@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "quickjs.h"
+#ifdef BYTEOS_QJS_USE_COMPAT
+#include "byteos_qjs_compat.h"
+#endif
 
 /* --- контекст движка: один на процесс -------------------------------- */
 static JSRuntime *s_rt;
@@ -84,6 +87,10 @@ int main(void)
     printf("result=[%s]\n", out);
     byteos_qjs_run("class A{constructor(v){this.v=v}} new A(7).v", (unsigned)strlen("class A{constructor(v){this.v=v}} new A(7).v"), out, sizeof out);
     printf("class=[%s]\n", out);
+    byteos_qjs_run("Math.round(Math.sin(1.57079632679))", (unsigned)strlen("Math.round(Math.sin(1.57079632679))"), out, sizeof out);
+    printf("sin(pi/2)=[%s]\n", out);
+    byteos_qjs_run("Math.round(Math.log(Math.E))", (unsigned)strlen("Math.round(Math.log(Math.E))"), out, sizeof out);
+    printf("log(e)=[%s]\n", out);
     byteos_qjs_destroy();
     return 0;
 }
