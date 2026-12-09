@@ -1,0 +1,439 @@
+/* apps/js/lexer.c - lexer for the ByteOS JS engine (ES5 subset).
+ *
+ * Written from the ECMA-262 lexical grammar: identifiers and keywords,
+ * numeric literals, string literals, punctuators with max-munch, and
+ * line and block comments. Operates directly on the source buffer and
+ * reuses no foreign engine code.
+ */
+#include "lexer.h"
+
+/* ------------------------------------------------------------------ */
+/* Character classes                                                   */
+/* ------------------------------------------------------------------ */
+
+static int lex_is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int lex_is_hex(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static int lex_is_ident_start(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           c == '_' || c == '$' || (unsigned char)c >= 0x80;
+}
+
+static int lex_is_ident_part(char c)
+{
+    return lex_is_ident_start(c) || lex_is_digit(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyword / punctuator lookups                                        */
+/* ------------------------------------------------------------------ */
+
+struct kw { const char *name; int id; };
+
+static const struct kw keywords[] = {
+    {"break", JS_KW_BREAK}, {"case", JS_KW_CASE}, {"catch", JS_KW_CATCH},
+    {"continue", JS_KW_CONTINUE}, {"default", JS_KW_DEFAULT},
+    {"delete", JS_KW_DELETE}, {"do", JS_KW_DO}, {"else", JS_KW_ELSE},
+    {"false", JS_KW_FALSE}, {"finally", JS_KW_FINALLY},
+    {"for", JS_KW_FOR}, {"function", JS_KW_FUNCTION}, {"if", JS_KW_IF},
+    {"in", JS_KW_IN}, {"instanceof", JS_KW_INSTANCEOF}, {"new", JS_KW_NEW},
+    {"null", JS_KW_NULL}, {"return", JS_KW_RETURN}, {"switch", JS_KW_SWITCH},
+    {"this", JS_KW_THIS}, {"throw", JS_KW_THROW}, {"true", JS_KW_TRUE},
+    {"try", JS_KW_TRY}, {"typeof", JS_KW_TYPEOF}, {"var", JS_KW_VAR},
+    {"void", JS_KW_VOID}, {"while", JS_KW_WHILE}, {"with", JS_KW_WITH},
+    {"let", JS_KW_LET}, {"const", JS_KW_CONST},
+    {"class", JS_KW_CLASS}, {"extends", JS_KW_EXTENDS},
+    {"super", JS_KW_SUPER}, {"static", JS_KW_STATIC},
+    {NULL, 0}
+};
+
+static int keyword_id(const char *s, unsigned len)
+{
+    const struct kw *k;
+    for (k = keywords; k->name; ++k) {
+        unsigned i = 0;
+        while (i < len && k->name[i] != '\0' && s[i] == k->name[i]) ++i;
+        if (i == len && k->name[i] == '\0') return k->id;
+    }
+    return -1;
+}
+
+void jslex_init(jslex_t *lx, const char *src, unsigned len)
+{
+    lx->src = src;
+    lx->len = len;
+    lx->pos = 0;
+    lx->line = 1;
+    lx->col = 1;
+    lx->regex_ok = 1;
+    lx->err = NULL;
+}
+
+/* Regex literal: /pattern/flags - body scan honours \\ escapes and
+ * character classes where '/' does not terminate. */
+static int lex_regex(jslex_t *lx, jstok_t *t)
+{
+    unsigned start = lx->pos + 1;
+    int in_class = 0;
+
+    ++lx->pos; ++lx->col;                       /* opening '/' */
+    for (;;) {
+        if (lx->pos >= lx->len) {
+            lx->err = "unterminated regex";
+            return -1;
+        }
+        char c = lx->src[lx->pos];
+        if (c == '\\') {
+            lx->pos += 2; lx->col += 2;
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            lx->err = "newline in regex";
+            return -1;
+        }
+        if (c == '[' && !in_class) in_class = 1;
+        else if (c == ']') in_class = 0;
+        else if (c == '/' && !in_class) break;
+        ++lx->pos; ++lx->col;
+    }
+    t->type = JS_TOK_STRING;
+    t->text = lx->src + start;
+    t->len = lx->pos - start;
+    t->code = JS_STR_REGEX;
+    ++lx->pos; ++lx->col;                       /* closing '/' */
+    while (lx->pos < lx->len && lex_is_ident_part(lx->src[lx->pos])) {
+        ++lx->pos; ++lx->col;                   /* flags (accepted, unused) */
+    }
+    return 1;
+}
+
+static int lex_advance(jslex_t *lx, jstok_t *t, int type, int code)
+{
+    (void)lx;
+    t->type = type;
+    t->code = code;
+    return 1;
+}
+
+static int lex_skip_ws_and_comments(jslex_t *lx)
+{
+    for (;;) {
+        char c;
+        if (lx->pos >= lx->len) return 0;
+        c = lx->src[lx->pos];
+        if (c == ' ' || c == '\t' || c == '\f' || c == '\v' || c == 0x0B) {
+            ++lx->pos; ++lx->col;
+        } else if (c == '\r') {
+            ++lx->pos; lx->col = 1;
+            if (lx->pos < lx->len && lx->src[lx->pos] == '\n') ++lx->pos;
+            ++lx->line;
+        } else if (c == '\n') {
+            ++lx->pos; ++lx->line; lx->col = 1;
+        } else if (c == '/' && lx->pos + 1 < lx->len) {
+            char c2 = lx->src[lx->pos + 1];
+            if (c2 == '/') {
+                lx->pos += 2; lx->col += 2;
+                while (lx->pos < lx->len && lx->src[lx->pos] != '\n' &&
+                       lx->src[lx->pos] != '\r')
+                    { ++lx->pos; ++lx->col; }
+            } else if (c2 == '*') {
+                lx->pos += 2; lx->col += 2;
+                for (;;) {
+                    if (lx->pos >= lx->len) { lx->err = "unterminated comment"; return -1; }
+                    if (lx->src[lx->pos] == '\n') { ++lx->line; lx->col = 1; }
+                    else ++lx->col;
+                    if (lx->src[lx->pos] == '*' &&
+                        lx->pos + 1 < lx->len &&
+                        lx->src[lx->pos + 1] == '/') {
+                        lx->pos += 2; lx->col += 2;
+                        break;
+                    }
+                    ++lx->pos;
+                }
+            } else {
+                return 0;   /* a '/' punctuator starts here */
+            }
+        } else {
+            return 0;
+        }
+    }
+}
+
+static int lex_number(jslex_t *lx, jstok_t *t)
+{
+    const char *s = lx->src;
+    unsigned start = lx->pos;
+    double val = 0.0;
+
+    if (s[lx->pos] == '0' && lx->pos + 1 < lx->len &&
+        (s[lx->pos + 1] == 'x' || s[lx->pos + 1] == 'X')) {
+        /* Hexadecimal integer literal. */
+        lx->pos += 2; lx->col += 2;
+        if (lx->pos >= lx->len || !lex_is_hex(s[lx->pos])) {
+            lx->err = "bad hex literal";
+            return -1;
+        }
+        while (lx->pos < lx->len && lex_is_hex(s[lx->pos])) {
+            char c = s[lx->pos];
+            int d = (c <= '9') ? (c - '0')
+                 : ((c <= 'F') ? (c - 'A' + 10) : (c - 'a' + 10));
+            val = val * 16.0 + d;
+            ++lx->pos; ++lx->col;
+        }
+    } else {
+        /* Decimal, optionally fractional, optionally exponent. */
+        while (lx->pos < lx->len &&
+               (lex_is_digit(s[lx->pos]) || s[lx->pos] == '_')) {
+            if (s[lx->pos] != '_') val = val * 10.0 + (s[lx->pos] - '0');
+            ++lx->pos; ++lx->col;
+        }        if (lx->pos < lx->len && s[lx->pos] == '.') {
+            ++lx->pos; ++lx->col;
+            double scale = 0.1;
+            while (lx->pos < lx->len &&
+                   (lex_is_digit(s[lx->pos]) || s[lx->pos] == '_')) {
+                if (s[lx->pos] != '_') val += (s[lx->pos] - '0') * scale;
+                scale /= 10.0;
+                ++lx->pos; ++lx->col;
+            }        }
+        if (lx->pos < lx->len && (s[lx->pos] == 'e' || s[lx->pos] == 'E')) {
+            unsigned save = lx->pos, savecol = lx->col;
+            double exp_val = 0.0;
+            unsigned exp_digits = 0;
+            int exp_sign = 1;
+            ++lx->pos; ++lx->col;           /* consume 'e'/'E' */
+            if (lx->pos < lx->len &&
+                (s[lx->pos] == '+' || s[lx->pos] == '-')) {
+                if (s[lx->pos] == '-') exp_sign = -1;
+                ++lx->pos; ++lx->col;
+            }
+            while (lx->pos < lx->len && lex_is_digit(s[lx->pos])) {
+                exp_val = exp_val * 10.0 + (s[lx->pos] - '0');
+                ++lx->pos; ++lx->col;
+                ++exp_digits;
+            }
+            if (exp_digits == 0u) {         /* не экспонента — откат */
+                lx->pos = save;
+                lx->col = savecol;
+            } else {
+                double e10 = 1.0;
+                unsigned k;
+                for (k = 0; k < (unsigned)exp_val; ++k) e10 *= 10.0;
+                if (exp_sign < 0) e10 = 1.0 / e10;
+                val *= e10;
+            }
+        }
+    }
+
+    /* BigInt-суффикс: 10n — приравниваем к обычному числу */
+    if (lx->pos < lx->len && s[lx->pos] == 'n' &&
+        (s[lx->pos - 1u] >= '0' && s[lx->pos - 1u] <= '9'))
+        { ++lx->pos; ++lx->col; }
+
+    t->type = JS_TOK_NUMBER;
+    t->len = lx->pos - start;
+    t->num = val;
+    return 1;
+}
+
+/* РЁР°Р±Р»РѕРЅРЅР°СЏ СЃС‚СЂРѕРєР° `...${...}...`: РѕС‚РґР°С‘Рј РІРµСЃСЊ СЃР»Р°Р№СЃ РјРµР¶РґСѓ РєР°РІС‹С‡РєР°РјРё РѕРґРЅРёРј
+ * С‚РѕРєРµРЅРѕРј. Р’РЅСѓС‚СЂРё ${} РїСЂРѕРїСѓСЃРєР°РµРј РІР»РѕР¶РµРЅРЅС‹Рµ СЃС‚СЂРѕРєРё Рё С€Р°Р±Р»РѕРЅС‹, С‡С‚РѕР±С‹
+ * РЅРµ СЃРїРѕС‚РєРЅСѓС‚СЊСЃСЏ Рѕ РёС… РєР°РІС‹С‡РєРё. Р Р°Р·Р±РёСЂР°РµС‚ РЅР° С‡Р°СЃС‚Рё РїР°СЂСЃРµСЂ. */
+static int lex_template(jslex_t *lx, jstok_t *t)
+{
+    unsigned start = lx->pos + 1u;
+
+    ++lx->pos; ++lx->col;
+    for (;;) {
+        char c;
+
+        if (lx->pos >= lx->len) { lx->err = "unterminated template"; return -1; }
+        c = lx->src[lx->pos];
+        if (c == '\\') { lx->pos += 2; lx->col += 2; continue; }
+        if (c == '`') break;
+        if (c == '$' && lx->pos + 1u < lx->len && lx->src[lx->pos + 1u] == '{') {
+            int depth = 0;
+
+            lx->pos += 2; lx->col += 2;
+            for (;;) {
+                char d;
+                if (lx->pos >= lx->len) { lx->err = "unterminated template"; return -1; }
+                d = lx->src[lx->pos];
+                if (d == '\\') { lx->pos += 2; lx->col += 2; continue; }
+                if (d == '`') {
+                    unsigned s2 = lx->pos;
+                    lx->pos = s2;
+                    if (lex_template(lx, t) < 0) return -1;
+                    continue;
+                }
+                if (d == '\'' || d == '"') {
+                    char q = d;
+                    ++lx->pos; ++lx->col;
+                    while (lx->pos < lx->len && lx->src[lx->pos] != q) {
+                        if (lx->src[lx->pos] == '\\' && lx->pos + 1u < lx->len) {
+                            lx->pos += 2; lx->col += 2;
+                            continue;
+                        }
+                        ++lx->pos; ++lx->col;
+                    }
+                    if (lx->pos < lx->len) { ++lx->pos; ++lx->col; }
+                    continue;
+                }
+                if (d == '{') { ++depth; }
+                else if (d == '}') {
+                    if (depth == 0) { ++lx->pos; ++lx->col; break; }
+                    --depth;
+                }
+                ++lx->pos; ++lx->col;
+            }
+            continue;
+        }
+        ++lx->pos; ++lx->col;
+    }
+    t->type = JS_TOK_TEMPLATE;
+    t->text = lx->src + start;
+    t->len = (unsigned)(lx->pos - start);
+    ++lx->pos; ++lx->col;   /* closing backtick */
+    return 1;
+}
+
+static int lex_string(jslex_t *lx, jstok_t *t)
+{
+    char quote = lx->src[lx->pos];
+    unsigned start = lx->pos + 1;
+    ++lx->pos; ++lx->col;
+    for (;;) {
+        if (lx->pos >= lx->len) { lx->err = "unterminated string"; return -1; }
+        char c = lx->src[lx->pos];
+        if (c == '\\') {
+            lx->pos += 2; lx->col += 2;
+            continue;
+        }
+        if (c == quote) break;
+        if (c == '\n' || c == '\r') { lx->err = "newline in string"; return -1; }
+        ++lx->pos; ++lx->col;
+    }
+    t->type = JS_TOK_STRING;
+    t->text = lx->src + start;
+    t->len = (unsigned)(lx->pos - start);
+    ++lx->pos; ++lx->col;   /* skip closing quote */
+    return 1;
+}
+
+/* Max-munch punctuator. Returns 1 and advances, or 0 if no punctuator. */
+static int lex_punctuator(jslex_t *lx, jstok_t *t)
+{
+    static const struct { const char *s; int id; } p[] = {
+        {"...", JS_PUNC_ELLIPSIS},
+        {"=>", JS_PUNC_ARROW},
+        {"**=", JS_PUNC_POW_EQ}, {"\077\077=", JS_PUNC_NULLISH_EQ},
+        {"||=", JS_PUNC_OR_EQ}, {"&&=", JS_PUNC_AND_EQ},
+        {"?.", JS_PUNC_OPTCHAIN}, {"??", JS_PUNC_NULLISH},
+        {"**", JS_PUNC_POW},
+        {">>>=", JS_PUNC_USHR_EQ}, {"<<=", JS_PUNC_SHL_EQ},
+        {">>=", JS_PUNC_SHR_EQ}, {"===", JS_PUNC_STREQ}, {"!==", JS_PUNC_STRNE},
+        {"<<", JS_PUNC_SHL}, {">>", JS_PUNC_SHR}, {">>>", JS_PUNC_USHR},
+        {"&&", JS_PUNC_ANDAND}, {"||", JS_PUNC_OROR},
+        {"++", JS_PUNC_INC}, {"--", JS_PUNC_DEC},
+        {"==", JS_PUNC_EQ}, {"!=", JS_PUNC_NE}, {"<=", JS_PUNC_LE},
+        {">=", JS_PUNC_GE}, {"+=", JS_PUNC_PLUSEQ}, {"-=", JS_PUNC_MINUSEQ},
+        {"*=", JS_PUNC_STAREQ}, {"/=", JS_PUNC_SLASHEQ}, {"%=", JS_PUNC_MODEQ},
+        {"&=", JS_PUNC_AMP_EQ}, {"|=", JS_PUNC_PIPE_EQ},
+        {"^=", JS_PUNC_CARET_EQ},
+        {"{", JS_PUNC_LCURLY}, {"}", JS_PUNC_RCURLY},
+        {"(", JS_PUNC_LPAREN}, {")", JS_PUNC_RPAREN},
+        {"[", JS_PUNC_LBRACK}, {"]", JS_PUNC_RBRACK},
+        {";", JS_PUNC_SEMI}, {",", JS_PUNC_COMMA}, {".", JS_PUNC_DOT},
+        {"?", JS_PUNC_QUESTION}, {":", JS_PUNC_COLON}, {"=", JS_PUNC_ASSIGN},
+        {"+", JS_PUNC_PLUS}, {"-", JS_PUNC_MINUS}, {"*", JS_PUNC_STAR},
+        {"/", JS_PUNC_SLASH}, {"%", JS_PUNC_MOD}, {"<", JS_PUNC_LT},
+        {">", JS_PUNC_GT}, {"!", JS_PUNC_NOT}, {"~", JS_PUNC_TILDE},
+        {"&", JS_PUNC_AMP}, {"|", JS_PUNC_PIPE}, {"^", JS_PUNC_CARET},
+    };
+    unsigned n = sizeof(p) / sizeof(p[0]);
+    unsigned best = 0, bestlen = 0;
+    unsigned i;
+
+    for (i = 0; i < n; ++i) {
+        unsigned j = 0;
+        while (p[i].s[j] != '\0') {
+            if (lx->pos + j >= lx->len || lx->src[lx->pos + j] != p[i].s[j])
+                break;
+            ++j;
+        }
+        if (p[i].s[j] == '\0' && j > bestlen) { bestlen = j; best = p[i].id; }
+    }
+    /* "a?.5:b" вЂ” С‚РµСЂРЅР°СЂ СЃ С‡РёСЃР»РѕРј, Р° РЅРµ optional chaining */
+    if (best == JS_PUNC_OPTCHAIN &&
+        lx->pos + 2u < lx->len &&
+        lx->src[lx->pos + 2u] >= '0' && lx->src[lx->pos + 2u] <= '9')
+        { best = JS_PUNC_QUESTION; bestlen = 1u; }
+    if (bestlen == 0) return 0;
+    t->text = lx->src + lx->pos;
+    t->len = bestlen;
+    lx->pos += bestlen;
+    lx->col += bestlen;
+    t->type = JS_TOK_PUNCT;
+    t->code = best;
+    return 1;
+}
+
+int jslex_next(jslex_t *lx, jstok_t *t)
+{
+    if (lex_skip_ws_and_comments(lx) < 0) return -1;
+    if (lx->pos >= lx->len) return 0;
+
+    t->text = lx->src + lx->pos;
+    t->line = lx->line;
+    t->col = lx->col;
+    /* code РѕР±РЅСѓР»СЏРµРј: Сѓ СЃС‚СЂРѕРє/С‡РёСЃРµР» РµРіРѕ РЅРµ СѓСЃС‚Р°РЅР°РІР»РёРІР°СЋС‚, Рё С‚РѕРіРґР° РѕСЃС‚Р°С‘С‚СЃСЏ С‡СѓР¶РѕР№ id
+     * (РЅР°РїСЂРёРјРµСЂ 1 = JS_STR_REGEX) вЂ” СЃС‚СЂРѕРєР° РїРѕСЃР»Рµ `case` РёРѕР»Р°СЃСЊ СЂРµРіСѓР»СЏСЂРєРѕР№. */
+    t->code = 0;
+
+    char c = lx->src[lx->pos];
+    if (lex_is_ident_start(c)) {
+        unsigned start = lx->pos;
+        while (lx->pos < lx->len && lex_is_ident_part(lx->src[lx->pos])) {
+            ++lx->pos; ++lx->col;
+        }
+        unsigned len = lx->pos - start;
+        t->len = len;
+        int kw = keyword_id(lx->src + start, len);
+        if (kw >= 0) return lex_advance(lx, t, JS_TOK_KEYWORD, kw);
+        return lex_advance(lx, t, JS_TOK_IDENT, 0);
+    }
+    if (lex_is_digit(c) ||
+        (c == '.' && lx->pos + 1 < lx->len &&
+         lex_is_digit(lx->src[lx->pos + 1]))) {
+        if (lex_number(lx, t) < 0) return -1;
+        t->line = lx->line; t->col = lx->col - t->len;
+        return 1;
+    }
+    if (c == '`') {
+        if (lex_template(lx, t) < 0) return -1;
+        return 1;
+    }
+    if (c == '\'' || c == '"') {
+        if (lex_string(lx, t) < 0) return -1;
+        t->line = lx->line; t->col = lx->col - t->len - 0;
+        t->col = lx->col - (unsigned)(t->len) - 1u;
+        return 1;
+    }
+    if (c == '/' && lx->regex_ok && lx->pos + 1 < lx->len &&
+        lx->src[lx->pos + 1] != '/' && lx->src[lx->pos + 1] != '*') {
+        if (lex_regex(lx, t) < 0) return -1;
+        return 1;
+    }
+    if (lex_punctuator(lx, t)) return 1;
+
+    lx->err = "unexpected character";
+    return -1;
+}

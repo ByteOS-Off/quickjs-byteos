@@ -1,0 +1,72 @@
+/* apps/js/js_types.h - freestanding type shim for the JS engine.
+ *
+ * js.plib is compiled with -nostdinc and -ffreestanding: no <stdint.h>,
+ * <stddef.h> or <string.h>. This header provides the small integer typedefs,
+ * NULL and the handful of string helpers the engine uses, the same way other
+ * kernel-side modules rely on include/byte.h.
+ */
+#ifndef JS_TYPES_H
+#define JS_TYPES_H
+
+#include "../../include/byte.h"
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+#ifndef SIZE_MAX
+#define SIZE_MAX 0xFFFFFFFFFFFFFFFFu
+#endif
+
+static inline unsigned js_strlen(const char *s)
+{
+    unsigned n = 0;
+    if (!s) return 0;
+    while (s[n]) ++n;
+    return n;
+}
+
+static inline int js_memcmp(const void *a, const void *b, unsigned n)
+{
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+    unsigned i;
+    for (i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return (int)x[i] - (int)y[i];
+    }
+    return 0;
+}
+
+static inline void js_memset(void *d, int c, unsigned n)
+{
+    unsigned char *p = (unsigned char *)d;
+    unsigned i;
+    for (i = 0; i < n; ++i) p[i] = (unsigned char)c;
+}
+
+static inline void js_memcpy(void *d, const void *s, unsigned n)
+{
+    const unsigned char *sp = (const unsigned char *)s;
+    unsigned char *dp = (unsigned char *)d;
+    unsigned i;
+    for (i = 0; i < n; ++i) dp[i] = sp[i];
+}
+
+static inline int js_strcmp(const char *a, const char *b)
+{
+    unsigned i = 0;
+    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        ++i;
+    }
+    return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+}
+
+#define strlen js_strlen
+#define memcmp js_memcmp
+#define memset js_memset
+#define memcpy js_memcpy
+#define strcmp js_strcmp
+
+#endif /* JS_TYPES_H */

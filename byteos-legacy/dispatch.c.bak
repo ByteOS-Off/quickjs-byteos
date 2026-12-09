@@ -1,0 +1,3405 @@
+/* apps/js/dispatch.c - js.plib entry points, standard library and DOM.
+ *
+ * Wraps the engine (lexer/parser/eval) behind the js_plib_exports_t ABI so an
+ * application can load js.plib the same way it loads net.plib/media.plib.
+ * Since ABI v2 the module also hosts a small DOM registry that the caller
+ * feeds through js_dom_* exports before running page scripts:
+ *
+ *   js_dom_reset()            - new page: wipe registry + globals + arenas
+ *   js_dom_add_el(...)        - register an element by id/tag/name/value
+ *   js_dom_get_str/set_str    - read back / poke element state
+ *   js_dom_set_doc/get_doc    - document.title / window.location.href
+ *   js_dom_take_written()     - fetch text produced by document.write()
+ *
+ * .plib constraint: the loader pages only the payload's loaded bytes, so
+ * .bss (zero-filled) is NOT mapped. Every static in this module therefore
+ * carries an explicit non-zero initializer to land in .data.
+ */
+#include "js_abi.h"
+#include "eval.h"
+
+/* РџСѓР» AST РѕР±С‰РёР№ РґР»СЏ РІСЃРµС… СЃРєСЂРёРїС‚РѕРІ СЃС‚СЂР°РЅРёС†С‹. Р”РµСЂРµРІСЊСЏ РЅРµ РїРµСЂРµР·Р°РїРёСЃС‹РІР°СЋС‚СЃСЏ:
+ * РєР°Р¶РґС‹Р№ СЃРєСЂРёРїС‚ РїРѕР»СѓС‡Р°РµС‚ СЃРІРѕР№ СЃСЂРµР· (РёРЅР°С‡Рµ С„СѓРЅРєС†РёРё, РѕР±СЉСЏРІР»РµРЅРЅС‹Рµ
+ * РІ РїРµСЂРІРѕРј СЃРєСЂРёРїС‚Рµ, РѕСЃС‚Р°РІР°Р»РёСЃСЊ СЃ СѓРєР°Р·Р°С‚РµР»СЏРјРё РЅР° РїРµСЂРµР·Р°РїРёСЃР°РЅРЅС‹Рµ
+ * СѓР·Р»С‹: #PF РёР»Рё В«bad nodeВ»). */
+#define JS_POOL_SIZE (10u * 1024u * 1024u)
+
+/* --- forward declarations (definition order independence) --------------- */
+static double to_number_idx(jsobj_t *a);
+static double to_number_idx2(jsobj_t *a, unsigned slot);
+static jsval_t str_sub0(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t str_sub1(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t str_sub2(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t str_lcase(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t str_ucase(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t str_tostring(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t arr_tostring(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t arr_map(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t arr_filter(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t arr_forEach(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t arr_reduce(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t obj_hasown(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static void js_queue_timer(jsval_t fn);
+static jsval_t el_append_child(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_remove_child(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_remove_self(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_set_attr(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_get_attr(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_add_listener(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_dispatch(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_click(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_query_one(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t el_query_all(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t cl_add(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t cl_remove(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t cl_contains(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t cl_toggle(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t dom_html_value(int slot, int text_only);
+static jsval_t native_noop(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static void num_to_key(unsigned v, char *buf, unsigned cap);
+static void js_queue_job(jsval_t fn, jsval_t arg, int derived);
+static int key_is_index(const char *k, unsigned kl);
+static void    set_member_pub(jsval_t obj, const char *key, unsigned klen, jsval_t v);
+static int     strict_eq_pub(jsval_t a, jsval_t b);
+jsval_t js_el_method_native(jsrt_t *rt, jsenv_t *callee, jsval_t *thisv,
+                            jsobj_t *args, unsigned argc);
+
+/* Mutable module state, forced into .data with a sentinel byte/pointer: the
+ * loader pages only the payload's loaded bytes, so any zero-initialized
+ * static ends up in .bss (NOT mapped) and is lost on load. s_env starts at a
+ * non-NULL sentinel (0x1) to stay in .data; ensure_env() replaces it with the
+ * real global environment on first use. */
+static char    s_script_pool[JS_POOL_SIZE] = { 0x01 };
+/* РЎРєРѕР»СЊРєРѕ Р±Р°Р№С‚ РїСѓР»Р° СѓР¶Рµ Р·Р°РЅСЏС‚Рѕ РїСЂРµРґС‹РґСѓС‰РёРјРё СЃРєСЂРёРїС‚Р°РјРё СЌС‚РѕР№ СЃС‚СЂР°РЅРёС†С‹.
+ * .bss РЅРµ РјР°РїРёС‚СЃСЏ, РїРѕСЌС‚РѕРјСѓ СЃРµРЅС‚РёРЅРµР» РЅРµРЅСѓР»РµРІРѕР№. */
+static unsigned s_pool_used = 0xFFFFFFFFu;
+static jsrt_t  s_rt = { .call_depth = 0x1u, .eval_depth = 0x1u, .ops = 0u,
+                        .threw = 0 };
+static jsenv_t *s_env = (jsenv_t *)0x1;   /* sentinel: "not yet initialized" */
+static int      s_inited = 1;
+/* РҐРѕРє СЃРµС‚Рё: С…РѕСЃС‚ (Р±СЂР°СѓР·РµСЂ) РІС‹РґР°С‘С‚ С„СѓРЅРєС†РёСЋ СЃРёРЅС…СЂРѕРЅРЅРѕРіРѕ GET. 0x1 вЂ” В«РЅРµ Р·Р°РґР°РЅВ». */
+typedef int (*js_http_get_t)(const char *url, char *out, unsigned cap);
+static void *s_http_get = (void *)0x1;
+
+/* ------------------------------------------------------------------ */
+/* DOM registry                                                        */
+/* ------------------------------------------------------------------ */
+
+#define JS_DOM_ELS 40
+typedef struct {
+    int     used;
+    char    id[48];
+    char    tag[16];
+    char    name[48];
+    char    value[160];
+    char    text[160];
+    char    href[160];
+    char    title[80];
+    char    src[160];
+    char    cls[96];            /* class="" */
+    jsobj_t props;              /* get/setAttribute, checked, etc. */
+    /* РґРµСЂРµРІРѕ */
+    int     parent;             /* СЃР»РѕС‚ СЂРѕРґРёС‚РµР»СЏ РёР»Рё -1 */
+    int     kids[16];
+    unsigned nkids;
+    /* СЃС‚РёР»Рё Рё СЃРїРёСЃРѕРє РєР»Р°СЃСЃРѕРІ РєР°Рє JS-РѕР±СЉРµРєС‚С‹ (СЃРѕР·РґР°СЋС‚СЃСЏ Р»РµРЅРёРІРѕ) */
+    jsval_t style_obj;
+    jsval_t classlist;
+    /* РїРѕРґРїРёСЃРєРё РЅР° СЃРѕР±С‹С‚РёСЏ */
+    char    ev_name[4][16];
+    jsval_t ev_fn[4];
+    jsval_t ev_this[4];
+    unsigned nev;
+} jsdom_el_t;
+
+static jsdom_el_t s_els[JS_DOM_ELS] = { { .used = 1, .id = "\x01" } };
+
+/* document-level state */
+static char s_doc_title[96]  = "\x01";
+static char s_doc_href[192]  = "\x01";
+static char s_doc_write[4096] = "\x01";
+static unsigned s_doc_write_len = 0xFFFFu;
+
+/* Dummy environment passed to the forms/images snapshot helpers. */
+static jsenv_t s_dummy_env = { .parent = 0, .names = {"\x02"}, .nlen = {1u}, .count = 0 };
+
+static jsdom_el_t *el_at(int slot)
+{
+    if (slot < 0 || slot >= JS_DOM_ELS) return 0;
+    if (!s_els[slot].used) return 0;
+    return &s_els[slot];
+}
+
+static jsdom_el_t *el_by_id(const char *id, unsigned len)
+{
+    for (int i = 0; i < JS_DOM_ELS; ++i) {
+        if (!s_els[i].used) continue;
+        if (js_strlen(s_els[i].id) == len &&
+            memcmp(s_els[i].id, id, len) == 0)
+            return &s_els[i];
+    }
+    return 0;
+}
+
+static int el_alloc(void)
+{
+    for (int i = 0; i < JS_DOM_ELS; ++i)
+        if (!s_els[i].used) {
+            jsdom_el_t *e = &s_els[i];
+            e->used = 1;
+            e->id[0] = '\0';
+            e->tag[0] = '\0';
+            e->name[0] = '\0';
+            e->value[0] = '\0';
+            e->text[0] = '\0';
+            e->href[0] = '\0';
+            e->title[0] = '\0';
+            e->src[0] = '\0';
+            e->cls[0] = '\0';
+            e->parent = -1;
+            e->nkids = 0;
+            e->style_obj = js_val_undef();
+            e->classlist = js_val_undef();
+            e->nev = 0;
+            memset(&e->props, 0, sizeof(e->props));
+            e->src[0] = '\0';
+            e->props.count = 0;
+            return i;
+        }
+    return -1;
+}
+
+static jsval_t el_val(int slot)
+{
+    jsval_t v = js_val_undef();
+    v.type = JSV_EL;
+    v.num = (double)slot;
+    return v;
+}
+
+static void cstr_copy(char *dst, unsigned cap, const char *src)
+{
+    unsigned n = 0;
+    if (!src) { dst[0] = '\0'; return; }
+    while (src[n] && n + 1u < cap) { dst[n] = src[n]; ++n; }
+    dst[n] = '\0';
+}
+
+/* Copy a JS string VALUE: slices are not NUL-terminated, so the length
+ * must be honoured or the source text after the slice leaks in. */
+static void str_val_copy(char *dst, unsigned cap, jsval_t v)
+{
+    unsigned n = v.str_len;
+    if (n >= cap) n = cap - 1u;
+    for (unsigned i = 0; i < n; ++i) dst[i] = v.str[i];
+    dst[n] = '\0';
+}
+
+static int key_is(const char *key, unsigned klen, const char *lit)
+{
+    unsigned l = js_strlen(lit);
+    return klen == l && memcmp(key, lit, l) == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Element property bridge (called from eval.c get/set_member)         */
+/* ------------------------------------------------------------------ */
+
+static jsval_t el_prop_get(jsdom_el_t *e, const char *key, unsigned klen)
+{
+    if (key_is(key, klen, "value"))    return js_val_str(e->value, (unsigned)js_strlen(e->value));
+    if (key_is(key, klen, "innerHTML") ||
+        key_is(key, klen, "textContent") ||
+        key_is(key, klen, "innerText"))
+        return js_val_str(e->text, (unsigned)js_strlen(e->text));
+    if (key_is(key, klen, "src"))      return js_val_str(e->src, (unsigned)js_strlen(e->src));
+    if (key_is(key, klen, "href"))     return js_val_str(e->href, (unsigned)js_strlen(e->href));
+    if (key_is(key, klen, "id"))       return js_val_str(e->id, (unsigned)js_strlen(e->id));
+    if (key_is(key, klen, "name"))     return js_val_str(e->name, (unsigned)js_strlen(e->name));
+    if (key_is(key, klen, "title"))    return js_val_str(e->title, (unsigned)js_strlen(e->title));
+    if (key_is(key, klen, "tagName"))  return js_val_str(e->tag, (unsigned)js_strlen(e->tag));
+    if (key_is(key, klen, "nodeName")) return js_val_str(e->tag, (unsigned)js_strlen(e->tag));
+    if (key_is(key, klen, "style"))    return js_obj_new();   /* transient */
+    if (e->props.count) {
+        unsigned i;
+        for (i = 0; i < e->props.count; ++i) {
+            if (e->props.keylens[i] == klen &&
+                memcmp(e->props.keys[i], key, klen) == 0)
+                return e->props.vals[i];
+        }
+    }
+    if (key_is(key, klen, "checked") ||
+        key_is(key, klen, "selectedIndex"))
+        return js_val_num(0.0);
+    return js_val_undef();
+}
+
+static jsval_t el_classlist(jsdom_el_t *e, int slot)
+{
+    if (e->classlist.type != JSV_OBJ) {
+        jsval_t o = js_obj_new();
+
+        js_obj_set(o, "__el", el_val(slot));
+        js_obj_set(o, "add", js_func_native(cl_add));
+        js_obj_set(o, "remove", js_func_native(cl_remove));
+        js_obj_set(o, "contains", js_func_native(cl_contains));
+        js_obj_set(o, "toggle", js_func_native(cl_toggle));
+        e->classlist = o;
+    }
+    return e->classlist;
+}
+
+static jsval_t el_style_obj(jsdom_el_t *e)
+{
+    if (e->style_obj.type != JSV_OBJ) e->style_obj = js_obj_new();
+    return e->style_obj;
+}
+
+static jsval_t el_children(int slot)
+{
+    jsdom_el_t *e = el_at(slot);
+    jsval_t out = js_obj_new();
+
+    if (e) {
+        unsigned i;
+
+        for (i = 0; i < e->nkids; ++i) {
+            char kb[12];
+
+            num_to_key(i, kb, sizeof kb);
+            js_obj_set_k(out, kb, (unsigned)js_strlen(kb), el_val(e->kids[i]));
+        }
+    }
+    return out;
+}
+
+jsval_t js_dom_el_get(int slot, const char *key, unsigned klen)
+{
+    jsdom_el_t *e = el_at(slot);
+    if (!e) return js_val_undef();
+    if (key_is(key, klen, "appendChild"))  return js_func_native(el_append_child);
+    if (key_is(key, klen, "removeChild"))  return js_func_native(el_remove_child);
+    if (key_is(key, klen, "remove"))       return js_func_native(el_remove_self);
+    if (key_is(key, klen, "setAttribute")) return js_func_native(el_set_attr);
+    if (key_is(key, klen, "getAttribute")) return js_func_native(el_get_attr);
+    if (key_is(key, klen, "addEventListener")) return js_func_native(el_add_listener);
+    if (key_is(key, klen, "removeEventListener")) return js_func_native(native_noop);
+    if (key_is(key, klen, "dispatchEvent")) return js_func_native(el_dispatch);
+    if (key_is(key, klen, "click"))        return js_func_native(el_click);
+    if (key_is(key, klen, "focus") || key_is(key, klen, "blur") ||
+        key_is(key, klen, "select") || key_is(key, klen, "submit"))
+        return js_func_native(native_noop);
+    if (key_is(key, klen, "querySelector")) return js_func_native(el_query_one);
+    if (key_is(key, klen, "querySelectorAll")) return js_func_native(el_query_all);
+    if (key_is(key, klen, "className")) return js_val_str(e->cls, (unsigned)js_strlen(e->cls));
+    if (key_is(key, klen, "classList")) return el_classlist(e, slot);
+    if (key_is(key, klen, "style"))     return el_style_obj(e);
+    if (key_is(key, klen, "children") || key_is(key, klen, "childNodes"))
+        return el_children(slot);
+    if (key_is(key, klen, "parentNode"))
+        return e->parent >= 0 ? el_val(e->parent) : js_val_null();
+    if (key_is(key, klen, "firstName")) return js_val_undef();
+    if (key_is(key, klen, "textContent") || key_is(key, klen, "innerText"))
+        return dom_html_value(slot, 1);
+    if (key_is(key, klen, "innerHTML"))
+        return dom_html_value(slot, 0);
+    return el_prop_get(e, key, klen);
+}
+
+void js_dom_el_set(int slot, const char *key, unsigned klen, jsval_t v)
+{
+    jsdom_el_t *e = el_at(slot);
+    if (!e) return;
+    if (key_is(key, klen, "value")) {
+        if (v.type == JSV_STR) str_val_copy(e->value, sizeof(e->value), v);
+        else if (v.type == JSV_NUM) { char b[32]; js_dtoa(v.num, b, sizeof b); cstr_copy(e->value, sizeof(e->value), b); }
+        else if (v.type == JSV_BOOL) cstr_copy(e->value, sizeof(e->value), v.boolean ? "true" : "");
+        return;
+    }
+    if (key_is(key, klen, "innerHTML") ||
+        key_is(key, klen, "textContent") ||
+        key_is(key, klen, "innerText")) {
+        if (v.type == JSV_STR) str_val_copy(e->text, sizeof(e->text), v);
+        else { char b[64]; js_val_to_str(v, b, sizeof b); cstr_copy(e->text, sizeof(e->text), b); }
+        return;
+    }
+    if (key_is(key, klen, "src"))  { if (v.type == JSV_STR) str_val_copy(e->src, sizeof(e->src), v); return; }
+    if (key_is(key, klen, "href")) { if (v.type == JSV_STR) str_val_copy(e->href, sizeof(e->href), v); return; }
+    if (key_is(key, klen, "id"))   { if (v.type == JSV_STR) str_val_copy(e->id, sizeof(e->id), v); return; }
+    if (key_is(key, klen, "name")) { if (v.type == JSV_STR) str_val_copy(e->name, sizeof(e->name), v); return; }
+    if (key_is(key, klen, "title")){ if (v.type == JSV_STR) str_val_copy(e->title, sizeof(e->title), v); return; }
+    if (key_is(key, klen, "className")) { if (v.type == JSV_STR) str_val_copy(e->cls, sizeof(e->cls), v); return; }
+    /* everything else lands in the property table */
+    {
+        unsigned i;
+        jsval_t stored = v;
+        if (v.type == JSV_STR) {
+            jsval_t dup = js_val_str(v.str, v.str_len);
+            stored = dup;
+        }
+        for (i = 0; i < e->props.count; ++i) {
+            if (e->props.keylens[i] == klen &&
+                memcmp(e->props.keys[i], key, klen) == 0) {
+                e->props.vals[i] = stored;
+                return;
+            }
+        }
+        if (e->props.count < JS_OBJ_KEYS) {
+            jsval_t key_v = js_val_str(key, klen);
+            e->props.keys[e->props.count] = key_v.str;
+            e->props.keylens[e->props.count] = klen;
+            e->props.vals[e->props.count] = stored;
+            ++e->props.count;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Element methods (no-ops so real-world scripts keep going)           */
+/* ------------------------------------------------------------------ */
+
+jsval_t js_el_method_native(jsrt_t *rt, jsenv_t *callee, jsval_t *thisv,
+                            jsobj_t *args, unsigned argc)
+{
+    (void)rt; (void)callee; (void)args; (void)argc;
+    if (thisv && thisv->type == JSV_EL) {
+        jsdom_el_t *e = el_at((int)thisv->num);
+        if (e && callee == 0) {
+            /* setAttribute(name, value) via arg inspection would need the
+             * name; handled by the native table below instead. */
+        }
+    }
+    return js_val_undef();
+}
+
+/* ------------------------------------------------------------------ */
+/* String / Array methods                                              */
+/* ------------------------------------------------------------------ */
+
+static void str_to_lower(char *dst, const char *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        dst[i] = c;
+    }
+    dst[n] = '\0';
+}
+
+static void str_to_upper(char *dst, const char *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i) {
+        char c = s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        dst[i] = c;
+    }
+    dst[n] = '\0';
+}
+
+static jsval_t recv_of(jsval_t *thisv)
+{
+    if (thisv) return *thisv;
+    return js_val_undef();
+}
+
+static jsval_t str_charAt(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)n;
+    jsval_t r = recv_of(t);
+    double i = to_number_idx(a);
+    if (r.type != JSV_STR) return js_val_str("", 0);
+    if (i < 0.0 || i >= (double)r.str_len) return js_val_str("", 0);
+    return js_val_str(r.str + (unsigned)i, 1u);
+}
+
+/* helper: numeric arg 0 */
+static double to_number_idx(jsobj_t *a)
+{
+    if (!a || a->count == 0u) return 0.0;
+    switch (a->vals[0].type) {
+    case JSV_NUM: return a->vals[0].num;
+    case JSV_BOOL: return a->vals[0].boolean ? 1.0 : 0.0;
+    case JSV_STR: {
+        double d = 0.0;
+        js_str_to_num(a->vals[0], &d);
+        return d;
+    }
+    default: return 0.0;
+    }
+}
+
+static jsval_t str_charCodeAt(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)n;
+    jsval_t r = recv_of(t);
+    double i = to_number_idx(a);
+    if (r.type != JSV_STR) return js_val_num(0.0);
+    if (i < 0.0 || i >= (double)r.str_len) return js_val_num(0.0);
+    return js_val_num((double)(unsigned char)r.str[(unsigned)i]);
+}
+
+static long str_find(jsval_t hay, jsval_t needle, double from)
+{
+    if (hay.type != JSV_STR || needle.type != JSV_STR) return -1;
+    if (needle.str_len == 0u) return (long)from;
+    if (hay.str_len < needle.str_len) return -1;
+    for (long i = (long)from; i + (long)needle.str_len <= (long)hay.str_len; ++i) {
+        if (memcmp(hay.str + i, needle.str, needle.str_len) == 0) return i;
+    }
+    return -1;
+}
+
+static jsval_t str_indexOf(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    jsval_t needle = (n >= 1u) ? a->vals[0] : js_val_str("", 0);
+    double from = (n >= 2u) ? to_number_idx2(a, 1) : 0.0;
+    return js_val_num((double)str_find(r, needle, from));
+}
+
+static double to_number_idx2(jsobj_t *a, unsigned slot)
+{
+    if (!a || a->count <= slot) return 0.0;
+    switch (a->vals[slot].type) {
+    case JSV_NUM: return a->vals[slot].num;
+    default: return 0.0;
+    }
+}
+
+static jsval_t str_lastIndexOf(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    jsval_t needle = (n >= 1u) ? a->vals[0] : js_val_str("", 0);
+    if (r.type != JSV_STR || needle.type != JSV_STR) return js_val_num(-1.0);
+    for (long i = (long)r.str_len - (long)needle.str_len; i >= 0; --i) {
+        if (memcmp(r.str + i, needle.str, needle.str_len) == 0)
+            return js_val_num((double)i);
+    }
+    return js_val_num(-1.0);
+}
+
+static jsval_t str_sub(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n,
+                       int mode)   /* 0=substring, 1=substr, 2=slice */
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_STR) return js_val_str("", 0);
+    double len = (double)r.str_len;
+    double s = to_number_idx(a);
+    double e = (n >= 2u) ? to_number_idx2(a, 1) : len;
+    if (mode == 1) {                       /* substr(start, length) */
+        if (n < 2u) e = len;
+        else e = s + to_number_idx2(a, 1);
+    }
+    if (s < 0.0) s = (mode == 2) ? (len + s < 0.0 ? 0.0 : len + s) : 0.0;
+    if (e < 0.0 && mode == 2) e = len + e;
+    if (s > len) s = len;
+    if (e > len) e = len;
+    if (e < s) { double tmp = s; s = e; e = tmp; }
+    return js_val_str(r.str + (unsigned)s, (unsigned)(e - s));
+}
+
+static jsval_t str_case(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n,
+                        int upper)
+{
+    (void)rt; (void)c; (void)a; (void)n;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_STR) return js_val_str("", 0);
+    char buf[160];
+    unsigned len = r.str_len < sizeof(buf) - 1u ? r.str_len : sizeof(buf) - 1u;
+    if (upper) str_to_upper(buf, r.str, len);
+    else       str_to_lower(buf, r.str, len);
+    return js_val_str(buf, len);
+}
+
+static jsval_t str_trim(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)a; (void)n;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_STR) return js_val_str("", 0);
+    unsigned i = 0, j = r.str_len;
+    while (i < j && (r.str[i] == ' ' || r.str[i] == '\t' ||
+                     r.str[i] == '\n' || r.str[i] == '\r')) ++i;
+    while (j > i && (r.str[j - 1u] == ' ' || r.str[j - 1u] == '\t' ||
+                     r.str[j - 1u] == '\n' || r.str[j - 1u] == '\r')) --j;
+    return js_val_str(r.str + i, j - i);
+}
+
+static jsval_t str_split(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    jsval_t sep = (n >= 1u) ? a->vals[0] : js_val_undef();
+    jsval_t arr = js_obj_new();
+    if (r.type != JSV_STR) return arr;
+    if (sep.type != JSV_STR || sep.str_len == 0u) {
+        set_member_pub(arr, "0", 1u, r);
+        return arr;
+    }
+    unsigned pos = 0, out = 0;
+    while (pos + sep.str_len <= r.str_len && out < 32u) {
+        if (memcmp(r.str + pos, sep.str, sep.str_len) == 0) {
+            char idx[12];
+            js_dtoa((double)out, idx, sizeof idx);
+            set_member_pub(arr, idx, (unsigned)js_strlen(idx),
+                           js_val_str(r.str + out, 0u));  /* placeholder */
+            /* rewrite: piece from slice_start */
+            ++out;
+            pos += sep.str_len;
+            continue;
+        }
+        ++pos;
+    }
+    /* second pass fills correctly */
+    arr.obj->count = 0;
+    {
+        unsigned start = 0;
+        out = 0;
+        pos = 0;
+        while (pos + sep.str_len <= r.str_len && out < 32u) {
+            if (memcmp(r.str + pos, sep.str, sep.str_len) == 0) {
+                char idx[12];
+                js_dtoa((double)out, idx, sizeof idx);
+                set_member_pub(arr, idx, (unsigned)js_strlen(idx),
+                               js_val_str(r.str + start, pos - start));
+                ++out;
+                pos += sep.str_len;
+                start = pos;
+                continue;
+            }
+            ++pos;
+        }
+        {
+            char idx[12];
+            js_dtoa((double)out, idx, sizeof idx);
+            set_member_pub(arr, idx, (unsigned)js_strlen(idx),
+                           js_val_str(r.str + start, r.str_len - start));
+        }
+    }
+    return arr;
+}
+
+static jsval_t str_replace(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_STR || n < 2u || a->vals[0].type != JSV_STR ||
+        a->vals[1].type != JSV_STR)
+        return r;
+    long at = str_find(r, a->vals[0], 0.0);
+    if (at < 0) return r;
+    {
+        char buf[256];
+        unsigned k = 0;
+        for (long i = 0; i < at && k + 1u < sizeof buf; ++i) buf[k++] = r.str[i];
+        for (unsigned i = 0; i < a->vals[1].str_len && k + 1u < sizeof buf; ++i)
+            buf[k++] = a->vals[1].str[i];
+        for (long i = at + (long)a->vals[0].str_len;
+             i < (long)r.str_len && k + 1u < sizeof buf; ++i)
+            buf[k++] = r.str[i];
+        return js_val_str(buf, k);
+    }
+}
+
+static jsval_t str_concat(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    char buf[256];
+    unsigned k = 0;
+    js_val_to_str(r, buf, sizeof buf);
+    k = (unsigned)js_strlen(buf);
+    for (unsigned i = 0; i < n && k + 1u < sizeof buf; ++i) {
+        char piece[160];
+        js_val_to_str(a->vals[i], piece, sizeof piece);
+        for (unsigned j = 0; piece[j] && k + 1u < sizeof buf; ++j)
+            buf[k++] = piece[j];
+    }
+    return js_val_str(buf, k);
+}
+
+/* --- array methods ------------------------------------------------------- */
+
+static jsval_t arr_push(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_OBJ || !r.obj) return js_val_num(0.0);
+    js_obj_mark_array(r);
+    for (unsigned i = 0; i < n; ++i) {
+        char idx[12];
+        js_dtoa((double)r.obj->count, idx, sizeof idx);
+        if (r.obj->count >= JS_OBJ_KEYS) break;
+        set_member_pub(r, idx, (unsigned)js_strlen(idx), a->vals[i]);
+    }
+    return js_val_num((double)r.obj->count);
+}
+
+static jsval_t arr_pop(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)a; (void)n;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_OBJ || !r.obj || r.obj->count == 0u)
+        return js_val_undef();
+    {
+        jsval_t last = r.obj->vals[r.obj->count - 1u];
+        r.obj->count -= 1u;
+        return last;
+    }
+}
+
+static jsval_t arr_join(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    jsval_t sep = (n >= 1u && a->vals[0].type == JSV_STR)
+                 ? a->vals[0] : js_val_str(",", 1u);
+    char buf[512];
+    unsigned k = 0;
+    if (r.type != JSV_OBJ || !r.obj) return js_val_str("", 0);
+    for (unsigned i = 0; i < r.obj->count; ++i) {
+        char piece[128];
+        js_val_to_str(r.obj->vals[i], piece, sizeof piece);
+        if (i > 0u) {
+            for (unsigned j = 0; j < sep.str_len && k + 1u < sizeof buf; ++j)
+                buf[k++] = sep.str[j];
+        }
+        for (unsigned j = 0; piece[j] && k + 1u < sizeof buf; ++j)
+            buf[k++] = piece[j];
+    }
+    return js_val_str(buf, k);
+}
+
+static jsval_t arr_indexOf(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_OBJ || !r.obj || n < 1u) return js_val_num(-1.0);
+    for (unsigned i = 0; i < r.obj->count; ++i) {
+        char ka[12], kb[12];
+        js_val_to_str(a->vals[0], kb, sizeof kb);
+        js_dtoa((double)i, ka, sizeof ka);
+        (void)ka; (void)kb;
+        if (strict_eq_pub(r.obj->vals[i], a->vals[0]))
+            return js_val_num((double)i);
+    }
+    return js_val_num(-1.0);
+}
+
+static jsval_t arr_slice(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    jsval_t r = recv_of(t);
+    jsval_t out = js_obj_new();
+    if (r.type != JSV_OBJ || !r.obj) return out;
+    double len = (double)r.obj->count;
+    double s = to_number_idx(a);
+    double e = (n >= 2u) ? to_number_idx2(a, 1) : len;
+    if (s < 0.0) s = len + s;
+    if (e < 0.0) e = len + e;
+    if (s < 0.0) s = 0.0;
+    if (e > len) e = len;
+    unsigned out_i = 0;
+    for (long i = (long)s; i < (long)e && i < (long)r.obj->count; ++i) {
+        char idx[12];
+        js_dtoa((double)out_i++, idx, sizeof idx);
+        set_member_pub(out, idx, (unsigned)js_strlen(idx), r.obj->vals[i]);
+    }
+    return out;
+}
+
+/* --- method table --------------------------------------------------------- */
+
+jsval_t js_builtin_method(jsval_t recv, const char *key, unsigned klen)
+{
+    (void)recv;
+#define M(s) key_is(key, klen, s)
+    if (recv.type == JSV_STR) {
+        if (M("charAt"))       return js_func_native(str_charAt);
+        if (M("charCodeAt"))   return js_func_native(str_charCodeAt);
+        if (M("indexOf"))      return js_func_native(str_indexOf);
+        if (M("lastIndexOf"))  return js_func_native(str_lastIndexOf);
+        if (M("substring"))    return js_func_native(str_sub0);
+        if (M("substr"))       return js_func_native(str_sub1);
+        if (M("slice"))        return js_func_native(str_sub2);
+        if (M("toLowerCase"))  return js_func_native(str_lcase);
+        if (M("toUpperCase"))  return js_func_native(str_ucase);
+        if (M("trim"))         return js_func_native(str_trim);
+        if (M("split"))        return js_func_native(str_split);
+        if (M("replace"))      return js_func_native(str_replace);
+        if (M("concat"))       return js_func_native(str_concat);
+        if (M("toString") || M("valueOf"))
+            return js_func_native(str_tostring);
+    } else if (recv.type == JSV_OBJ) {
+        if (M("push"))         return js_func_native(arr_push);
+        if (M("pop"))          return js_func_native(arr_pop);
+        if (M("join"))         return js_func_native(arr_join);
+        if (M("indexOf"))      return js_func_native(arr_indexOf);
+        if (M("slice"))        return js_func_native(arr_slice);
+        if (M("toString") || M("valueOf"))
+            return js_func_native(arr_tostring);
+        if (M("map"))          return js_func_native(arr_map);
+        if (M("filter"))       return js_func_native(arr_filter);
+        if (M("forEach"))      return js_func_native(arr_forEach);
+        if (M("reduce"))       return js_func_native(arr_reduce);
+        if (M("hasOwnProperty"))
+            return js_func_native(obj_hasown);
+    }
+#undef M
+    return js_val_undef();
+}
+
+/* thin wrappers so the table stays readable */
+static jsval_t str_sub0(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n) { return str_sub(rt, c, t, a, n, 0); }
+static jsval_t str_sub1(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n) { return str_sub(rt, c, t, a, n, 1); }
+static jsval_t str_sub2(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n) { return str_sub(rt, c, t, a, n, 2); }
+static jsval_t str_lcase(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n) { return str_case(rt, c, t, a, n, 0); }
+static jsval_t str_ucase(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n) { return str_case(rt, c, t, a, n, 1); }
+static jsval_t str_tostring(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ (void)rt;(void)c;(void)a;(void)n; return recv_of(t); }
+static jsval_t arr_tostring(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ (void)n; return arr_join(rt, c, t, a, 0); }
+static jsval_t obj_hasown(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)n;
+    jsval_t r = recv_of(t);
+    if (r.type != JSV_OBJ || !r.obj || n < 1u || a->vals[0].type != JSV_STR)
+        return js_val_bool(0);
+    for (unsigned i = 0; i < r.obj->count; ++i) {
+        if (r.obj->keylens[i] == a->vals[0].str_len &&
+            memcmp(r.obj->keys[i], a->vals[0].str, a->vals[0].str_len) == 0)
+            return js_val_bool(1);
+    }
+    return js_val_bool(0);
+}
+
+/* eval.c helpers re-exposed */
+static void set_member_pub(jsval_t obj, const char *key, unsigned klen, jsval_t v)
+{
+    js_obj_set_k(obj, key, klen, v);
+}
+
+static int strict_eq_pub(jsval_t a, jsval_t b)
+{
+    return js_strict_eq(a, b);
+}
+
+
+/* === Р–РёРІРѕР№ DOM: РґРµСЂРµРІРѕ, Р°С‚СЂРёР±СѓС‚С‹, СЃРѕР±С‹С‚РёСЏ, РІС‹Р±РѕСЂРєРё ============== */
+
+static int el_slot(jsval_t v)
+{
+    return (v.type == JSV_EL) ? (int)v.num : -1;
+}
+
+static void el_detach(int slot)
+{
+    jsdom_el_t *e = el_at(slot);
+    jsdom_el_t *p;
+    unsigned i;
+
+    if (!e || e->parent < 0) return;
+    p = el_at(e->parent);
+    if (p) {
+        for (i = 0; i < p->nkids; ++i) {
+            if (p->kids[i] == slot) {
+                for (unsigned k = i + 1u; k < p->nkids; ++k)
+                    p->kids[k - 1u] = p->kids[k];
+                --p->nkids;
+                break;
+            }
+        }
+    }
+    e->parent = -1;
+}
+
+static void el_append(int parent, int child)
+{
+    jsdom_el_t *p = el_at(parent);
+    jsdom_el_t *c = el_at(child);
+
+    if (!p || !c || parent == child) return;
+    el_detach(child);
+    if (p->nkids < 16u) {
+        p->kids[p->nkids++] = child;
+        c->parent = parent;
+    }
+}
+
+/* РЎРµСЂРёР°Р»РёР·Р°С†РёСЏ РїРѕРґРґРµСЂРµРІР° РІ HTML. */
+static void dom_attr(char *out, unsigned cap, unsigned *o, const char *name,
+                     const char *val)
+{
+    unsigned i = 0;
+
+    while (name[i] && *o + 1u < cap) out[(*o)++] = name[i++];
+    if (*o + 1u < cap) out[(*o)++] = '=';
+    if (*o + 1u < cap) out[(*o)++] = '"';
+    for (i = 0; val[i] && *o + 1u < cap; ++i) out[(*o)++] = val[i];
+    if (*o + 1u < cap) out[(*o)++] = '"';
+    if (*o + 1u < cap) out[(*o)++] = ' ';
+}
+
+static void dom_serialize(int slot, char *out, unsigned cap, unsigned *o,
+                          int text_only, int depth)
+{
+    jsdom_el_t *e = el_at(slot);
+    unsigned i;
+
+    if (!e || depth > 12 || *o + 1u >= cap) return;
+    if (e->tag[0] == '#' && e->tag[1] == 't') {      /* #text */
+        for (i = 0; e->text[i] && *o + 1u < cap; ++i) out[(*o)++] = e->text[i];
+        return;
+    }
+    if (!text_only) {
+        if (*o + 1u < cap) out[(*o)++] = '<';
+        for (i = 0; e->tag[i] && *o + 1u < cap; ++i) out[(*o)++] = e->tag[i];
+        if (*o + 1u < cap) out[(*o)++] = ' ';
+        if (e->id[0]) dom_attr(out, cap, o, "id", e->id);
+        if (e->cls[0]) dom_attr(out, cap, o, "class", e->cls);
+        if (e->value[0]) dom_attr(out, cap, o, "value", e->value);
+        if (e->href[0]) dom_attr(out, cap, o, "href", e->href);
+        if (e->src[0]) dom_attr(out, cap, o, "src", e->src);
+        if (*o + 1u < cap) out[(*o)++] = '>';
+    }
+    for (i = 0; i < e->nkids; ++i)
+        dom_serialize(e->kids[i], out, cap, o, text_only, depth + 1);
+    if (e->nkids == 0u && e->text[0]) {
+        for (i = 0; e->text[i] && *o + 1u < cap; ++i) out[(*o)++] = e->text[i];
+    }
+    if (!text_only) {
+        if (*o + 1u < cap) out[(*o)++] = '<';
+        if (*o + 1u < cap) out[(*o)++] = '/';
+        for (i = 0; e->tag[i] && *o + 1u < cap; ++i) out[(*o)++] = e->tag[i];
+        if (*o + 1u < cap) out[(*o)++] = '>';
+    }
+}
+
+static jsval_t dom_html_value(int slot, int text_only)
+{
+    static char buf[2048];
+    unsigned o = 0;
+
+    dom_serialize(slot, buf, sizeof buf, &o, text_only, 0);
+    buf[o] = '\0';
+    return js_val_str(buf, o);
+}
+
+static jsval_t el_append_child(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t), ch;
+    (void)rt; (void)c;
+    if (me < 0 || n < 1u) return js_val_undef();
+    ch = el_slot(a->vals[0]);
+    if (ch < 0) return a->vals[0];
+    el_append(me, ch);
+    return a->vals[0];
+}
+
+static jsval_t el_remove_child(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int ch;
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_undef();
+    ch = el_slot(a->vals[0]);
+    if (ch >= 0) el_detach(ch);
+    return a->vals[0];
+}
+
+static jsval_t el_remove_self(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t);
+    (void)rt; (void)c; (void)a; (void)n;
+    if (me >= 0) el_detach(me);
+    return js_val_undef();
+}
+
+static jsval_t el_set_attr(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t);
+    jsdom_el_t *e;
+    char vb[160];
+    (void)rt; (void)c;
+    if (me < 0 || n < 2u || a->vals[0].type != JSV_STR) return js_val_undef();
+    e = el_at(me);
+    if (!e) return js_val_undef();
+    if (a->vals[1].type == JSV_STR) {
+        unsigned k = a->vals[1].str_len;
+        if (k > sizeof vb - 1u) k = sizeof vb - 1u;
+        for (unsigned i = 0; i < k; ++i) vb[i] = a->vals[1].str[i];
+        vb[k] = '\0';
+    } else {
+        js_val_to_str(a->vals[1], vb, sizeof vb);
+    }
+    {
+        const char *nm = a->vals[0].str;
+        unsigned nl = a->vals[0].str_len;
+
+        if (key_is(nm, nl, "id")) { cstr_copy(e->id, sizeof e->id, vb); return js_val_undef(); }
+        if (key_is(nm, nl, "class")) { cstr_copy(e->cls, sizeof e->cls, vb); return js_val_undef(); }
+        if (key_is(nm, nl, "value")) { cstr_copy(e->value, sizeof e->value, vb); return js_val_undef(); }
+        if (key_is(nm, nl, "href")) { cstr_copy(e->href, sizeof e->href, vb); return js_val_undef(); }
+        if (key_is(nm, nl, "src")) { cstr_copy(e->src, sizeof e->src, vb); return js_val_undef(); }
+        if (key_is(nm, nl, "title")) { cstr_copy(e->title, sizeof e->title, vb); return js_val_undef(); }
+        /* РїСЂРѕРёР·РІРѕР»СЊРЅС‹Р№ Р°С‚СЂРёР±СѓС‚ вЂ” РІ С‚Р°Р±Р»РёС†Сѓ СЃРІРѕР№СЃС‚РІ СЌР»РµРјРµРЅС‚Р° */
+        {
+            unsigned i;
+
+            for (i = 0; i < e->props.count; ++i) {
+                if (e->props.keylens[i] == nl &&
+                    memcmp(e->props.keys[i], nm, nl) == 0) {
+                    e->props.vals[i] = js_val_str(vb, (unsigned)js_strlen(vb));
+                    return js_val_undef();
+                }
+            }
+            if (e->props.count < JS_OBJ_KEYS) {
+                jsval_t kv = js_val_str(nm, nl);
+
+                e->props.keys[e->props.count] = kv.str;
+                e->props.keylens[e->props.count] = nl;
+                e->props.vals[e->props.count] =
+                    js_val_str(vb, (unsigned)js_strlen(vb));
+                ++e->props.count;
+            }
+        }
+    }
+    return js_val_undef();
+}
+
+static jsval_t el_get_attr(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t);
+    jsdom_el_t *e;
+    (void)rt; (void)c;
+    if (me < 0 || n < 1u || a->vals[0].type != JSV_STR) return js_val_null();
+    e = el_at(me);
+    if (!e) return js_val_null();
+    {
+        const char *nm = a->vals[0].str;
+        unsigned nl = a->vals[0].str_len;
+
+        if (key_is(nm, nl, "id")) return js_val_str(e->id, (unsigned)js_strlen(e->id));
+        if (key_is(nm, nl, "class")) return js_val_str(e->cls, (unsigned)js_strlen(e->cls));
+        if (key_is(nm, nl, "value")) return js_val_str(e->value, (unsigned)js_strlen(e->value));
+        if (key_is(nm, nl, "href")) return js_val_str(e->href, (unsigned)js_strlen(e->href));
+        if (key_is(nm, nl, "src")) return js_val_str(e->src, (unsigned)js_strlen(e->src));
+        if (key_is(nm, nl, "title")) return js_val_str(e->title, (unsigned)js_strlen(e->title));
+        {
+            unsigned i;
+
+            for (i = 0; i < e->props.count; ++i) {
+                if (e->props.keylens[i] == nl &&
+                    memcmp(e->props.keys[i], nm, nl) == 0)
+                    return e->props.vals[i];
+            }
+        }
+    }
+    return js_val_null();
+}
+
+static jsval_t el_add_listener(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t);
+    jsdom_el_t *e;
+    (void)rt; (void)c;
+    if (me < 0 || n < 2u || a->vals[0].type != JSV_STR) return js_val_undef();
+    e = el_at(me);
+    if (!e || e->nev >= 4u) return js_val_undef();
+    {
+        unsigned k = a->vals[0].str_len;
+        if (k > 15u) k = 15u;
+        for (unsigned i = 0; i < k; ++i) e->ev_name[e->nev][i] = a->vals[0].str[i];
+        e->ev_name[e->nev][k] = '\0';
+        e->ev_fn[e->nev] = a->vals[1];
+        e->ev_this[e->nev] = *t;
+        ++e->nev;
+    }
+    return js_val_undef();
+}
+
+static jsval_t el_dispatch(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_slot(*t);
+    jsdom_el_t *e;
+    (void)c;
+    if (me < 0 || n < 1u || a->vals[0].type != JSV_STR) return js_val_bool(0);
+    e = el_at(me);
+    if (!e) return js_val_bool(0);
+    for (unsigned i = 0; i < e->nev; ++i) {
+        if (js_strlen(e->ev_name[i]) == a->vals[0].str_len &&
+            memcmp(e->ev_name[i], a->vals[0].str, a->vals[0].str_len) == 0) {
+            jsval_t th = e->ev_this[i];
+            (void)js_call_fn(rt, e->ev_fn[i], th, 0, 0u);
+        }
+    }
+    return js_val_bool(1);
+}
+
+static jsval_t el_click(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t ev;
+    (void)a; (void)n;
+    ev = js_val_str("click", 5u);
+    {
+        jsobj_t args;
+        args.count = 1;
+        args.vals[0] = ev;
+        return el_dispatch(rt, c, t, &args, 1u);
+    }
+}
+
+/* Р’С‹Р±РѕСЂРєР° РїРѕ С‚РµРіСѓ / .class / #id, РѕР±С…РѕРґ РґРµСЂРµРІР° РѕС‚ СЌР»РµРјРµРЅС‚Р° (РёР»Рё РѕС‚ РєРѕСЂРЅСЏ). */
+static int dom_match(int slot, const char *sel, unsigned slen)
+{
+    jsdom_el_t *e = el_at(slot);
+
+    if (!e || (slen && sel[0] == '#')) {
+        if (!e) return 0;
+    }
+    if (slen == 0u) return 1;
+    if (sel[0] == '#') {
+        return js_strlen(e->id) == slen - 1u &&
+               memcmp(e->id, sel + 1, slen - 1u) == 0;
+    }
+    if (sel[0] == '.') {
+        const char *want = sel + 1;
+        unsigned wl = slen - 1u;
+        unsigned i = 0;
+
+        while (e->cls[i]) {
+            unsigned start = i, len;
+
+            while (e->cls[i] && e->cls[i] != ' ') ++i;
+            len = i - start;
+            if (len == wl && memcmp(e->cls + start, want, wl) == 0) return 1;
+            if (e->cls[i] == ' ') ++i;
+        }
+        return 0;
+    }
+    return js_strlen(e->tag) == slen && memcmp(e->tag, sel, slen) == 0;
+}
+
+static void dom_collect(int slot, const char *sel, unsigned slen, jsval_t out,
+                        unsigned *count)
+{
+    jsdom_el_t *e = el_at(slot);
+    unsigned i;
+
+    if (!e) return;
+    if (dom_match(slot, sel, slen) && *count < 20u) {
+        char kb[12];
+        num_to_key(*count, kb, sizeof kb);
+        js_obj_set_k(out, kb, (unsigned)js_strlen(kb), el_val(slot));
+        ++(*count);
+    }
+    for (i = 0; i < e->nkids; ++i)
+        dom_collect(e->kids[i], sel, slen, out, count);
+}
+
+static int dom_root(void)
+{
+    for (int i = 0; i < JS_DOM_ELS; ++i)
+        if (s_els[i].used && s_els[i].tag[0] && s_els[i].parent < 0 &&
+            !(s_els[i].tag[0] == '#' && s_els[i].tag[1] == 't'))
+            return i;
+    return -1;
+}
+
+static jsval_t el_query(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n, int all)
+{
+    jsval_t out = js_obj_new();
+    unsigned count = 0;
+    int root = el_slot(*t);
+
+    (void)rt; (void)c;
+    if (n < 1u || a->vals[0].type != JSV_STR) return all ? out : js_val_null();
+    if (root < 0) root = dom_root();
+    if (root >= 0) dom_collect(root, a->vals[0].str, a->vals[0].str_len, out, &count);
+    if (!all) return count > 0u ? out.obj->vals[0] : js_val_null();
+    return out;
+}
+
+static jsval_t el_query_one(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return el_query(rt, c, t, a, n, 0); }
+
+static jsval_t el_query_all(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return el_query(rt, c, t, a, n, 1); }
+
+/* classList: СЌР»РµРјРµРЅС‚ РґРѕСЃС‚Р°С‘Рј РёР· this вЂ” Р»РёР±Рѕ СЌС‚Рѕ СЃР°Рј СЌР»РµРјРµРЅС‚, Р»РёР±Рѕ РѕР±СЉРµРєС‚ СЃ __el */
+static int el_from_val(jsval_t v)
+{
+    if (v.type == JSV_EL) return (int)v.num;
+    if (v.type == JSV_OBJ && v.obj) {
+        unsigned i;
+
+        for (i = 0; i < v.obj->count; ++i) {
+            const char *k = v.obj->keys[i];
+
+            if (v.obj->keylens[i] == 4u && k[0] == '_' && k[1] == '_' &&
+                k[2] == 'e' && k[3] == 'l')
+                return (int)v.obj->vals[i].num;
+        }
+    }
+    return -1;
+}
+
+static int cls_has(const char *cls, const char *want, unsigned wl)
+{
+    unsigned i = 0;
+
+    while (cls[i]) {
+        unsigned st = i;
+
+        while (cls[i] && cls[i] != ' ') ++i;
+        if (i - st == wl && memcmp(cls + st, want, wl) == 0) return 1;
+        if (cls[i] == ' ') ++i;
+    }
+    return 0;
+}
+
+static jsval_t cl_add(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_from_val(*t);
+    jsdom_el_t *e = el_at(me);
+    (void)rt; (void)c;
+    if (!e || n < 1u || a->vals[0].type != JSV_STR) return js_val_undef();
+    if (cls_has(e->cls, a->vals[0].str, a->vals[0].str_len)) return js_val_undef();
+    if (e->cls[0]) cstr_copy(e->cls + js_strlen(e->cls),
+                             (unsigned)(sizeof e->cls - js_strlen(e->cls)), " ");
+    cstr_copy(e->cls + js_strlen(e->cls),
+              (unsigned)(sizeof e->cls - js_strlen(e->cls)), a->vals[0].str);
+    return js_val_undef();
+}
+
+static jsval_t cl_contains(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_from_val(*t);
+    jsdom_el_t *e = el_at(me);
+    (void)rt; (void)c;
+    if (!e || n < 1u || a->vals[0].type != JSV_STR) return js_val_bool(0);
+    return js_val_bool(cls_has(e->cls, a->vals[0].str, a->vals[0].str_len));
+}
+
+static jsval_t cl_remove(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_from_val(*t);
+    jsdom_el_t *e = el_at(me);
+    char tmp[96];
+    unsigned o = 0, i = 0;
+    (void)rt; (void)c;
+    if (!e || n < 1u || a->vals[0].type != JSV_STR) return js_val_undef();
+    while (e->cls[i]) {
+        unsigned st = i, len;
+
+        while (e->cls[i] && e->cls[i] != ' ') ++i;
+        len = i - st;
+        if (!(len == a->vals[0].str_len &&
+              memcmp(e->cls + st, a->vals[0].str, len) == 0)) {
+            if (o && o + 1u < sizeof tmp) tmp[o++] = ' ';
+            for (unsigned k = 0; k < len && o + 1u < sizeof tmp; ++k)
+                tmp[o++] = e->cls[st + k];
+        }
+        if (e->cls[i] == ' ') ++i;
+    }
+    tmp[o] = '\0';
+    cstr_copy(e->cls, sizeof e->cls, tmp);
+    return js_val_undef();
+}
+
+static jsval_t cl_toggle(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int me = el_from_val(*t);
+    jsdom_el_t *e = el_at(me);
+
+    if (!e || n < 1u || a->vals[0].type != JSV_STR) return js_val_bool(0);
+    if (cls_has(e->cls, a->vals[0].str, a->vals[0].str_len)) {
+        (void)cl_remove(rt, c, t, a, n);
+        return js_val_bool(0);
+    }
+    (void)cl_add(rt, c, t, a, n);
+    return js_val_bool(1);
+}
+
+/* ------------------------------------------------------------------ */
+/* document / window / navigator / Math / JSON / globals                */
+/* ------------------------------------------------------------------ */
+
+static void doc_write_append(const char *s, unsigned len)
+{
+    if (s_doc_write_len == 0xFFFFu) s_doc_write_len = 0u;
+    for (unsigned i = 0; i < len; ++i) {
+        if (s_doc_write_len + 1u >= sizeof(s_doc_write)) return;
+        s_doc_write[s_doc_write_len++] = s[i];
+    }
+    s_doc_write[s_doc_write_len] = '\0';
+}
+
+static jsval_t native_document_write(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                     jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    for (unsigned i = 0; i < n; ++i) {
+        if (a->vals[i].type == JSV_STR)
+            doc_write_append(a->vals[i].str, a->vals[i].str_len);
+        else {
+            char piece[64];
+            js_val_to_str(a->vals[i], piece, sizeof piece);
+            doc_write_append(piece, (unsigned)js_strlen(piece));
+        }
+    }
+    return js_val_undef();
+}
+
+static jsval_t native_get_element_by_id(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                        jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u || a->vals[0].type != JSV_STR) return js_val_null();
+    {
+        jsdom_el_t *e = el_by_id(a->vals[0].str, a->vals[0].str_len);
+        if (!e) return js_val_null();
+        return el_val((int)(e - s_els));
+    }
+}
+
+static jsval_t native_create_text(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                 jsobj_t *a, unsigned n)
+{
+    int slot = el_alloc();
+    jsdom_el_t *e;
+
+    (void)rt; (void)c; (void)t;
+    if (slot < 0) return js_val_null();
+    e = &s_els[slot];
+    cstr_copy(e->tag, sizeof(e->tag), "#text");
+    if (n >= 1u) {
+        if (a->vals[0].type == JSV_STR)
+            cstr_copy(e->text, sizeof(e->text), a->vals[0].str);
+        else
+            js_val_to_str(a->vals[0], e->text, sizeof(e->text));
+    }
+    return el_val(slot);
+}
+
+static jsval_t native_create_element(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                     jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    int slot = el_alloc();
+    if (slot < 0) return js_val_null();
+    if (n >= 1u && a->vals[0].type == JSV_STR)
+        cstr_copy(s_els[slot].tag, sizeof(s_els[slot].tag), a->vals[0].str);
+    return el_val(slot);
+}
+
+static jsval_t native_query_all(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                jsobj_t *a, unsigned n, int by_what)
+{
+    /* getElementsByTagName / getElementsByName / forms / images */
+    (void)rt; (void)c; (void)t;
+    jsval_t arr = js_obj_new();
+    const char *want = (n >= 1u && a->vals[0].type == JSV_STR)
+                       ? a->vals[0].str : "";
+    unsigned want_len = (n >= 1u && a->vals[0].type == JSV_STR)
+                        ? a->vals[0].str_len : 0u;
+    unsigned out = 0;
+    if (!want && by_what == 0) return arr;
+    for (int i = 0; i < JS_DOM_ELS; ++i) {
+        if (!s_els[i].used) continue;
+        if (by_what == 0) {                    /* by tag name */
+            if (js_strlen(s_els[i].tag) != want_len ||
+                memcmp(s_els[i].tag, want, want_len) != 0) continue;
+        } else {                               /* by name */
+            if (js_strlen(s_els[i].name) != want_len ||
+                memcmp(s_els[i].name, want, want_len) != 0) continue;
+        }
+        char idx[12];
+        js_dtoa((double)out++, idx, sizeof idx);
+        set_member_pub(arr, idx, (unsigned)js_strlen(idx), el_val(i));
+    }
+    return arr;
+}
+
+static jsval_t native_get_by_tag(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                 jsobj_t *a, unsigned n)
+{ return native_query_all(rt, c, t, a, n, 0); }
+
+static jsval_t native_get_by_name(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                  jsobj_t *a, unsigned n)
+{ return native_query_all(rt, c, t, a, n, 1); }
+
+static jsval_t native_get_forms(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                jsobj_t *a, unsigned n)
+{
+    jsval_t tag = js_val_str("form", 4u);
+    jsobj_t args; args.count = 1u; args.vals[0] = tag;
+    (void)c; (void)t; (void)a; (void)n;
+    return native_query_all(rt, &s_dummy_env, t, &args, 1u, 0);
+}
+
+static jsval_t native_get_images(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                 jsobj_t *a, unsigned n)
+{
+    jsval_t tag = js_val_str("img", 3u);
+    jsobj_t args; args.count = 1u; args.vals[0] = tag;
+    (void)c; (void)t; (void)a; (void)n;
+    return native_query_all(rt, &s_dummy_env, t, &args, 1u, 0);
+}
+
+static jsval_t forms_snapshot(void)
+{
+    return native_get_forms(&s_rt, 0, 0, 0, 0);
+}
+
+static jsval_t images_snapshot(void)
+{
+    return native_get_images(&s_rt, 0, 0, 0, 0);
+}
+
+static jsval_t native_add_listener(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                   jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    return js_val_undef();     /* events are never fired by this engine */
+}
+
+static jsval_t native_noop(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                           jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    return js_val_undef();
+}
+
+static jsval_t native_alert(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                            jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)n;
+    if (a && a->count >= 1u) doc_write_append("", 0);
+    return js_val_undef();
+}
+
+static jsval_t native_set_timeout(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                  jsobj_t *a, unsigned n)
+{
+    (void)c; (void)t;
+    (void)rt;
+    if (n >= 1u) js_queue_timer(a->vals[0]);
+    return js_val_num(1.0);
+}
+
+/* --- Math -------------------------------------------------------------- */
+
+static double js_sqrt_approx(double x)
+{
+    if (x <= 0.0) return 0.0;
+    double r = x;
+    for (int i = 0; i < 24; ++i) r = 0.5 * (r + x / r);   /* Newton */
+    return r;
+}
+
+static jsval_t math_unary(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                          unsigned n, int op)
+{
+    (void)rt; (void)c; (void)t;
+    double x = to_number_idx(a);
+    (void)n;
+    switch (op) {
+    case 0: { /* floor */
+        double r = (double)(long long)x;
+        if (x < 0.0 && x != r) { r -= 1.0; }
+        return js_val_num(r);
+    }
+    case 1: { /* ceil  */
+        double r = (double)(long long)x;
+        if (x > 0.0 && x != r) { r += 1.0; }
+        return js_val_num(r);
+    }
+    case 2: { /* round */
+        double r = (x < 0.0) ? -(double)((long long)(-x + 0.5))
+                             :  (double)((long long)(x + 0.5));
+        return js_val_num(r);
+    }
+    case 3: return js_val_num(x < 0.0 ? -x : x);                       /* abs */
+    case 4: return js_val_num(js_sqrt_approx(x));                      /* sqrt */
+    case 5: { /* trunc */ return js_val_num((double)((long long)x)); }
+    }
+    return js_val_undef();
+}
+
+static jsval_t math_floor(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 0); }
+static jsval_t math_ceil(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 1); }
+static jsval_t math_round(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 2); }
+static jsval_t math_abs(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 3); }
+static jsval_t math_sqrt(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 4); }
+static jsval_t math_trunc(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_unary(rt, c, t, a, n, 5); }
+
+static jsval_t math_minmax(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                           unsigned n, int is_min)
+{
+    (void)rt; (void)c; (void)t;
+    double best = 0.0;
+    for (unsigned i = 0; i < n; ++i) {
+        double x = 0.0;
+        switch (a->vals[i].type) {
+        case JSV_NUM: x = a->vals[i].num; break;
+        default: x = 0.0; break;
+        }
+        if (i == 0u) { best = x; continue; }
+        if (is_min ? (x < best) : (x > best)) best = x;
+    }
+    return js_val_num(best);
+}
+
+static jsval_t math_min(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_minmax(rt, c, t, a, n, 1); }
+static jsval_t math_max(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{ return math_minmax(rt, c, t, a, n, 0); }
+
+static jsval_t math_pow(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)n;
+    double x = to_number_idx(a);
+    double e = to_number_idx2(a, 1);
+    double r = 1.0;
+    if (e < 0.0) { x = 1.0 / x; e = -e; }
+    for (double k = 0.0; k < e; k += 1.0) r *= x;
+    return js_val_num(r);
+}
+
+static unsigned s_rand_state = 0x2A5F17u;
+
+static jsval_t math_random(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    s_rand_state = s_rand_state * 1664525u + 1013904223u;
+    return js_val_num((double)(s_rand_state >> 8) / 16777216.0);
+}
+
+/* --- parseInt / parseFloat / Number / String ---------------------------- */
+
+static jsval_t global_parseInt(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_num(0.0);
+    if (a->vals[0].type == JSV_NUM) return js_val_num((double)(long long)a->vals[0].num);
+    /* js_to_number parses the leading numeric prefix ("42px" -> 42) */
+    return js_val_num((double)(long long)js_to_number(a->vals[0]));
+}
+
+static jsval_t global_parseFloat(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_num(0.0);
+    if (a->vals[0].type == JSV_NUM) return a->vals[0];
+    return js_val_num(js_to_number(a->vals[0]));
+}
+
+static jsval_t global_isNaN(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_bool(1);
+    double d = 0.0;
+    if (a->vals[0].type == JSV_NUM) d = a->vals[0].num;
+    return js_val_bool(d != d);
+}
+
+static jsval_t global_String(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_str("", 0);
+    char buf[128];
+    js_val_to_str(a->vals[0], buf, sizeof buf);
+    return js_val_str(buf, (unsigned)js_strlen(buf));
+}
+
+double js_to_number(jsval_t v);
+static double to_number_pub(jsval_t v) { return js_to_number(v); }
+
+static jsval_t global_Number(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_num(0.0);
+    if (a->vals[0].type == JSV_NUM) return a->vals[0];
+    if (a->vals[0].type == JSV_BOOL) return js_val_num(a->vals[0].boolean ? 1.0 : 0.0);
+    if (a->vals[0].type == JSV_STR) return js_val_num(to_number_pub(a->vals[0]));
+    return js_val_num(0.0);
+}
+
+static double to_number_pub(jsval_t v);
+
+static jsval_t global_Boolean(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_bool(0);
+    switch (a->vals[0].type) {
+    case JSV_NUM: return js_val_bool(a->vals[0].num != 0.0);
+    case JSV_STR: return js_val_bool(a->vals[0].str_len != 0u);
+    case JSV_BOOL: return a->vals[0];
+    default: return js_val_bool(1);
+    }
+}
+
+static jsval_t global_encodeURI(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u || a->vals[0].type != JSV_STR) return js_val_str("", 0);
+    char buf[256];
+    unsigned k = 0;
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned i = 0; i < a->vals[0].str_len && k + 3u < sizeof buf; ++i) {
+        unsigned char ch = (unsigned char)a->vals[0].str[i];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+            ch == '.' || ch == '~' || ch == '=') {
+            buf[k++] = (char)ch;
+        } else {
+            buf[k++] = '%';
+            buf[k++] = hex[ch >> 4];
+            buf[k++] = hex[ch & 15u];
+        }
+    }
+    return js_val_str(buf, k);
+}
+
+/* --- JSON ---------------------------------------------------------------- */
+
+static const char *json_skip_ws(const char *s, const char *end)
+{
+    while (s < end && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) ++s;
+    return s;
+}
+
+static jsval_t json_parse_value(jsrt_t *rt, const char **sp, const char *end,
+                                unsigned depth);
+
+static jsval_t json_parse_string(const char **sp, const char *end)
+{
+    const char *s = *sp;
+    if (s >= end || *s != '"') return js_val_undef();
+    ++s;
+    const char *start = s;
+    char buf[256];
+    unsigned k = 0;
+    while (s < end && *s != '"') {
+        char c = *s;
+        if (c == '\\' && s + 1u < end) {
+            ++s;
+            char e = *s;
+            if (e == 'n') c = '\n';
+            else if (e == 't') c = '\t';
+            else if (e == 'r') c = '\r';
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else c = e;
+        }
+        if (k + 1u < sizeof buf) buf[k++] = c;
+        ++s;
+    }
+    *sp = (s < end) ? s + 1u : s;
+    return js_val_str(buf, k);
+    (void)start;
+}
+
+static jsval_t json_parse_value(jsrt_t *rt, const char **sp, const char *end,
+                                unsigned depth)
+{
+    const char *s = json_skip_ws(*sp, end);
+    *sp = s;    /* keep the caller's cursor in sync (string branch reads it) */
+    if (s >= end || depth > 12u) return js_val_undef();
+    if (*s == '"') return json_parse_string(sp, end);
+    if (*s == '{') {
+        jsval_t obj = js_obj_new();
+        ++s;
+        for (;;) {
+            s = json_skip_ws(s, end);
+            if (s >= end) break;
+            if (*s == '}') { ++s; break; }
+            jsval_t key = json_parse_string(&s, end);
+            s = json_skip_ws(s, end);
+            if (s < end && *s == ':') ++s;
+            jsval_t val = json_parse_value(rt, &s, end, depth + 1u);
+            if (key.type == JSV_STR)
+                set_member_pub(obj, key.str, key.str_len, val);
+            s = json_skip_ws(s, end);
+            if (s < end && *s == ',') { ++s; continue; }
+            if (s < end && *s == '}') { ++s; break; }
+            if (s >= end) break;
+        }
+        *sp = s;
+        return obj;
+    }
+    if (*s == '[') {
+        jsval_t arr = js_obj_new();
+        unsigned idx = 0;
+        ++s;
+        for (;;) {
+            s = json_skip_ws(s, end);
+            if (s >= end) break;
+            if (*s == ']') { ++s; break; }
+            jsval_t val = json_parse_value(rt, &s, end, depth + 1u);
+            char kbuf[12];
+            js_dtoa((double)idx++, kbuf, sizeof kbuf);
+            set_member_pub(arr, kbuf, (unsigned)js_strlen(kbuf), val);
+            s = json_skip_ws(s, end);
+            if (s < end && *s == ',') { ++s; continue; }
+            if (s < end && *s == ']') { ++s; break; }
+            if (s < end) ++s;
+            else break;
+        }
+        *sp = s;
+        return arr;
+    }
+    if (*s == 't' && s + 4u <= end && s[1] == 'r') { *sp = s + 4u; return js_val_bool(1); }
+    if (*s == 'f' && s + 5u <= end) { *sp = s + 5u; return js_val_bool(0); }
+    if (*s == 'n' && s + 4u <= end) { *sp = s + 4u; return js_val_null(); }
+    {   /* number */
+        char buf[40];
+        unsigned k = 0;
+        if (*s == '-' || *s == '+') buf[k++] = *s++;
+        while (s < end && ((*s >= '0' && *s <= '9') || *s == '.' ||
+               *s == 'e' || *s == 'E' || *s == '-' || *s == '+')) {
+            if ((buf[k] == 'e' || buf[k] == 'E') && (*s == '-' || *s == '+') && k < 38u) {
+                buf[k++] = *s++;
+                continue;
+            }
+            if (*s == '-' || *s == '+') break;
+            if (k + 1u >= sizeof buf) break;
+            buf[k++] = *s++;
+        }
+        *sp = s;
+        double d = 0.0;
+        js_str_to_num(js_val_str(buf, k), &d);
+        return js_val_num(d);
+    }
+}
+
+static jsval_t native_json_parse(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)c; (void)t;
+    if (n < 1u || a->vals[0].type != JSV_STR) return js_val_undef();
+    const char *s = a->vals[0].str;
+    const char *end = s + a->vals[0].str_len;
+    s_rt.threw = 0;
+    return json_parse_value(rt, &s, end, 0u);
+}
+
+static void json_stringify_value(jsval_t v, char *out, unsigned cap, unsigned *used,
+                                 unsigned depth)
+{
+    if (*used + 8u >= cap || depth > 8u) return;
+    switch (v.type) {
+    case JSV_NUM: {
+        char b[40];
+        js_dtoa(v.num, b, sizeof b);
+        for (unsigned i = 0; b[i] && *used + 1u < cap; ++i) out[(*used)++] = b[i];
+        return;
+    }
+    case JSV_BOOL:
+        out[(*used)++] = v.boolean ? 't' : 'f';
+        if (v.boolean) out[(*used)++] = 'r', out[(*used)++] = 'u', out[(*used)++] = 'e';
+        else out[(*used)++] = 'a', out[(*used)++] = 'l', out[(*used)++] = 's', out[(*used)++] = 'e';
+        return;
+    case JSV_STR:
+        out[(*used)++] = '"';
+        for (unsigned i = 0; i < v.str_len && *used + 2u < cap; ++i) {
+            if (v.str[i] == '"' || v.str[i] == '\\') out[(*used)++] = '\\';
+            out[(*used)++] = v.str[i];
+        }
+        out[(*used)++] = '"';
+        return;
+    case JSV_OBJ: {
+        if (!v.obj) { out[(*used)++] = 'n'; out[(*used)++] = 'u';
+                      out[(*used)++] = 'l'; out[(*used)++] = 'l'; return; }
+        out[(*used)++] = '{';
+        for (unsigned i = 0; i < v.obj->count; ++i) {
+            if (i > 0u) out[(*used)++] = ',';
+            jsval_t k = js_val_str(v.obj->keys[i], v.obj->keylens[i]);
+            json_stringify_value(k, out, cap, used, depth + 1u);
+            out[(*used)++] = ':';
+            json_stringify_value(v.obj->vals[i], out, cap, used, depth + 1u);
+        }
+        out[(*used)++] = '}';
+        return;
+    }
+    case JSV_NULL:
+        out[(*used)++] = 'n'; out[(*used)++] = 'u';
+        out[(*used)++] = 'l'; out[(*used)++] = 'l';
+        return;
+    default:
+        return;
+    }
+}
+
+static jsval_t native_json_stringify(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_undef();
+    static char buf[1024] = { 0x01 };
+    unsigned used = 0u;
+    json_stringify_value(a->vals[0], buf, sizeof buf, &used, 0u);
+    buf[used < sizeof buf ? used : sizeof buf - 1u] = '\0';
+    return js_val_str(buf, used);
+}
+
+/* ------------------------------------------------------------------ */
+/* Global environment setup                                             */
+/* ------------------------------------------------------------------ */
+
+
+/* --- РјРёРєСЂРѕР·Р°РґР°С‡Рё, С‚Р°Р№РјРµСЂС‹ Рё Promise --------------------------------- */
+#define JS_JOB_MAX   64
+#define JS_PROM_MAX  16
+
+typedef struct {
+    jsval_t fn;
+    jsval_t arg;
+    int     derived;      /* id РѕР±РµС‰Р°РЅРёСЏ, РєРѕС‚РѕСЂРѕРµ Р·Р°РєСЂРѕРµС‚СЃСЏ СЂРµР·СѓР»СЊС‚Р°С‚РѕРј */
+} js_job_t;
+
+static js_job_t s_jobs[JS_JOB_MAX];
+static unsigned s_job_count;
+static jsval_t  s_timers[JS_JOB_MAX];
+static unsigned s_timer_count;
+
+typedef struct {
+    int     used;
+    int     state;        /* 0 pending, 1 fulfilled, 2 rejected */
+    jsval_t value;
+    jsval_t on_ok;
+    jsval_t on_err;
+    int     derived;
+    int     has_ok;
+    int     has_err;
+} js_prom_t;
+
+static js_prom_t s_prom[JS_PROM_MAX];
+static int s_prom_cur = -1;
+
+static void js_queue_job(jsval_t fn, jsval_t arg, int derived)
+{
+    if (s_job_count >= JS_JOB_MAX) return;
+    s_jobs[s_job_count].fn = fn;
+    s_jobs[s_job_count].arg = arg;
+    s_jobs[s_job_count].derived = derived;
+    ++s_job_count;
+}
+
+static void js_queue_timer(jsval_t fn)
+{
+    if (s_timer_count >= JS_JOB_MAX) return;
+    s_timers[s_timer_count++] = fn;
+}
+
+static int prom_alloc(void)
+{
+    int i;
+
+    for (i = 0; i < JS_PROM_MAX; ++i) {
+        if (!s_prom[i].used) {
+            s_prom[i].used = 1;
+            s_prom[i].state = 0;
+            s_prom[i].value = js_val_undef();
+            s_prom[i].on_ok = js_val_undef();
+            s_prom[i].on_err = js_val_undef();
+            s_prom[i].derived = -1;
+            s_prom[i].has_ok = 0;
+            s_prom[i].has_err = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int prom_id_of(jsval_t obj)
+{
+    unsigned i;
+
+    if (obj.type != JSV_OBJ || !obj.obj) return -1;
+    for (i = 0; i < obj.obj->count; ++i) {
+        const char *k = obj.obj->keys[i];
+
+        if (obj.obj->keylens[i] == 5u && k[0] == '_' && k[1] == '_' &&
+            k[2] == 'p' && k[3] == 'i' && k[4] == 'd')
+            return (int)obj.obj->vals[i].num;
+    }
+    return -1;
+}
+
+static jsval_t native_promise_then(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                   jsobj_t *a, unsigned n);
+static jsval_t native_promise_catch(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                    jsobj_t *a, unsigned n);
+
+static jsval_t prom_object(int id)
+{
+    jsval_t o = js_obj_new();
+
+    js_obj_set(o, "__pid", js_val_num((double)id));
+    js_obj_set(o, "then", js_func_native(native_promise_then));
+    js_obj_set(o, "catch", js_func_native(native_promise_catch));
+    return o;
+}
+
+static void prom_settle(int id, int state, jsval_t value)
+{
+    if (id < 0 || id >= JS_PROM_MAX || !s_prom[id].used) return;
+    if (s_prom[id].state) return;
+    s_prom[id].state = state;
+    s_prom[id].value = value;
+    if (state == 1 && s_prom[id].has_ok) {
+        js_queue_job(s_prom[id].on_ok, value, s_prom[id].derived);
+        s_prom[id].has_ok = 0;
+    }
+    if (state == 2 && s_prom[id].has_err) {
+        js_queue_job(s_prom[id].on_err, value, s_prom[id].derived);
+        s_prom[id].has_err = 0;
+    }
+}
+
+static jsval_t native_promise_then(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                   jsobj_t *a, unsigned n)
+{
+    int id = prom_id_of(*t);
+    int dev = prom_alloc();
+    jsval_t dobj = prom_object(dev);
+
+    (void)rt; (void)c;
+    if (id >= 0) {
+        s_prom[id].derived = dev;
+        if (n >= 1u) {
+            s_prom[id].on_ok = a->vals[0];
+            s_prom[id].has_ok = 1;
+            if (s_prom[id].state == 1) {
+                js_queue_job(a->vals[0], s_prom[id].value, dev);
+                s_prom[id].has_ok = 0;
+            }
+        }
+        if (n >= 2u) {
+            s_prom[id].on_err = a->vals[1];
+            s_prom[id].has_err = 1;
+            if (s_prom[id].state == 2) {
+                js_queue_job(a->vals[1], s_prom[id].value, dev);
+                s_prom[id].has_err = 0;
+            }
+        }
+    }
+    return dobj;
+}
+
+static jsval_t native_promise_catch(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                    jsobj_t *a, unsigned n)
+{
+    int id = prom_id_of(*t);
+    int dev = prom_alloc();
+    jsval_t dobj = prom_object(dev);
+
+    (void)rt; (void)c;
+    if (id >= 0 && n >= 1u) {
+        s_prom[id].derived = dev;
+        s_prom[id].on_err = a->vals[0];
+        s_prom[id].has_err = 1;
+        if (s_prom[id].state == 2) {
+            js_queue_job(a->vals[0], s_prom[id].value, dev);
+            s_prom[id].has_err = 0;
+        }
+    }
+    return dobj;
+}
+
+static jsval_t native_promise_resolve(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                      jsobj_t *a, unsigned n)
+{
+    jsval_t v = (n >= 1u) ? a->vals[0] : js_val_undef();
+
+    (void)rt; (void)c; (void)t;
+    prom_settle(s_prom_cur, 1, v);
+    return v;
+}
+
+static jsval_t native_promise_reject(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                     jsobj_t *a, unsigned n)
+{
+    jsval_t v = (n >= 1u) ? a->vals[0] : js_val_undef();
+
+    (void)rt; (void)c; (void)t;
+    prom_settle(s_prom_cur, 2, v);
+    return v;
+}
+
+static jsval_t native_promise_ctor(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                   jsobj_t *a, unsigned n)
+{
+    int id = prom_alloc();
+    jsval_t obj = prom_object(id);
+    int save_cur = s_prom_cur;
+
+    (void)c; (void)t;
+    if (id >= 0 && n >= 1u) {
+        jsval_t argv[2];
+
+        s_prom_cur = id;
+        argv[0] = js_func_native(native_promise_resolve);
+        argv[1] = js_func_native(native_promise_reject);
+        (void)js_call_fn(rt, a->vals[0], obj, argv, 2u);
+    }
+    (void)save_cur;   /* РѕСЃС‚Р°РІР»СЏРµРј id: СЂРµР·РѕР»РІ РёР· С‚Р°Р№РјРµСЂР° РґРѕР»Р¶РµРЅ РїРѕРїР°СЃС‚СЊ РІ СЌС‚Рѕ РѕР±РµС‰Р°РЅРёРµ */
+    return obj;
+}
+
+static jsval_t native_promise_static_resolve(jsrt_t *rt, jsenv_t *c,
+                                             jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int id = prom_alloc();
+    jsval_t obj = prom_object(id);
+
+    (void)rt; (void)c; (void)t;
+    prom_settle(id, 1, (n >= 1u) ? a->vals[0] : js_val_undef());
+    return obj;
+}
+
+static jsval_t native_promise_static_reject(jsrt_t *rt, jsenv_t *c,
+                                            jsval_t *t, jsobj_t *a, unsigned n)
+{
+    int id = prom_alloc();
+    jsval_t obj = prom_object(id);
+
+    (void)rt; (void)c; (void)t;
+    prom_settle(id, 2, (n >= 1u) ? a->vals[0] : js_val_undef());
+    return obj;
+}
+
+/* --- fetch ------------------------------------------------------------- */
+static jsval_t prom_resolved(jsval_t v)
+{
+    int id = prom_alloc();
+    jsval_t o = prom_object(id);
+
+    prom_settle(id, 1, v);
+    return o;
+}
+
+static jsval_t resp_body(jsval_t *t)
+{
+    if (t && t->type == JSV_OBJ && t->obj) {
+        unsigned i;
+
+        for (i = 0; i < t->obj->count; ++i) {
+            const char *k = t->obj->keys[i];
+
+            if (t->obj->keylens[i] == 6u && k[0] == '_' && k[1] == '_' &&
+                k[2] == 'b' && k[3] == 'o' && k[4] == 'd' && k[5] == 'y')
+                return t->obj->vals[i];
+        }
+    }
+    return js_val_str("", 0);
+}
+
+static jsval_t native_response_text(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                    jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)a; (void)n;
+    return prom_resolved(resp_body(t));
+}
+
+static jsval_t native_response_json(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                    jsobj_t *a, unsigned n)
+{
+    jsval_t body = resp_body(t);
+    const char *sp;
+    const char *end;
+
+    (void)c; (void)a; (void)n;
+    if (body.type != JSV_STR) return prom_resolved(js_val_undef());
+    sp = body.str;
+    end = body.str + body.str_len;
+    return prom_resolved(json_parse_value(rt, &sp, end, 0u));
+}
+
+static jsval_t native_fetch(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                            unsigned n)
+{
+    static char body[16384];
+    char url[256];
+    jsval_t resp = js_obj_new();
+    int got = 0;
+
+    (void)rt; (void)c; (void)t;
+    url[0] = '\0';
+    body[0] = '\0';
+    if (n >= 1u && a->vals[0].type == JSV_STR) {
+        unsigned k = a->vals[0].str_len;
+
+        if (k > sizeof url - 1u) k = sizeof url - 1u;
+        for (unsigned i = 0; i < k; ++i) url[i] = a->vals[0].str[i];
+        url[k] = '\0';
+    }
+    if (url[0] && s_http_get != (void *)0x1) {
+        js_http_get_t fn = (js_http_get_t)s_http_get;
+
+        got = fn(url, body, sizeof body);
+    }
+    if (got < 0) got = 0;
+    body[got < (int)sizeof body ? got : (int)sizeof body - 1] = '\0';
+    js_obj_set(resp, "ok", js_val_bool(got > 0));
+    js_obj_set(resp, "status", js_val_num(got > 0 ? 200.0 : 0.0));
+    js_obj_set(resp, "__body", js_val_str(body, (unsigned)js_strlen(body)));
+    js_obj_set(resp, "text", js_func_native(native_response_text));
+    js_obj_set(resp, "json", js_func_native(native_response_json));
+    return prom_resolved(resp);
+}
+
+
+/* --- XMLHttpRequest (СЃРёРЅС…СЂРѕРЅРЅРѕ, РЅР° С‚РѕРј Р¶Рµ С…РѕРєРµ СЃРµС‚Рё) ------------------ */
+static jsval_t xhr_open(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (t && t->type == JSV_OBJ && n >= 2u && a->vals[1].type == JSV_STR) {
+        js_obj_set(*t, "__url", js_val_str(a->vals[1].str, a->vals[1].str_len));
+        js_obj_set(*t, "readyState", js_val_num(1.0));
+    }
+    return js_val_undef();
+}
+
+static jsval_t xhr_send(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    static char body[16384];
+    int got = 0;
+    jsval_t url = js_val_str("", 0);
+    (void)rt; (void)c; (void)a; (void)n;
+
+    if (t && t->type == JSV_OBJ && t->obj) {
+        unsigned i;
+
+        url = js_val_str("", 0);
+        for (i = 0; i < t->obj->count; ++i) {
+            const char *k = t->obj->keys[i];
+
+            if (t->obj->keylens[i] == 5u && k[0] == '_' && k[1] == '_' &&
+                k[2] == 'u' && k[3] == 'r' && k[4] == 'l')
+                url = t->obj->vals[i];
+        }
+    }
+    if (url.type == JSV_STR && url.str_len && s_http_get != (void *)0x1) {
+        char ub[256];
+        unsigned k = url.str_len;
+        js_http_get_t fn = (js_http_get_t)s_http_get;
+
+        if (k > sizeof ub - 1u) k = sizeof ub - 1u;
+        for (unsigned i = 0; i < k; ++i) ub[i] = url.str[i];
+        ub[k] = '\0';
+        got = fn(ub, body, sizeof body);
+    }
+    if (got < 0) got = 0;
+    body[got < (int)sizeof body ? got : (int)sizeof body - 1] = '\0';
+    if (t && t->type == JSV_OBJ) {
+        jsval_t cb = js_val_undef();
+
+        js_obj_set(*t, "responseText", js_val_str(body, (unsigned)js_strlen(body)));
+        js_obj_set(*t, "response", js_val_str(body, (unsigned)js_strlen(body)));
+        js_obj_set(*t, "status", js_val_num(got > 0 ? 200.0 : 0.0));
+        js_obj_set(*t, "readyState", js_val_num(4.0));
+        if (t->obj) {
+            for (unsigned i = 0; i < t->obj->count; ++i) {
+                const char *k = t->obj->keys[i];
+
+                if (t->obj->keylens[i] == 6u && k[0] == 'o' && k[1] == 'n' &&
+                    k[2] == 'l' && k[3] == 'o' && k[4] == 'a' && k[5] == 'd')
+                    cb = t->obj->vals[i];
+            }
+        }
+        if (cb.type == JSV_FN || cb.type == JSV_NATIVE)
+            js_queue_job(cb, js_val_undef(), -1);
+    }
+    return js_val_undef();
+}
+
+static jsval_t native_xhr(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t o = js_obj_new();
+
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    js_obj_set(o, "open", js_func_native(xhr_open));
+    js_obj_set(o, "send", js_func_native(xhr_send));
+    js_obj_set(o, "abort", js_func_native(native_noop));
+    js_obj_set(o, "setRequestHeader", js_func_native(native_noop));
+    js_obj_set(o, "responseText", js_val_str("", 0));
+    js_obj_set(o, "status", js_val_num(0.0));
+    js_obj_set(o, "readyState", js_val_num(0.0));
+    js_obj_set(o, "onload", js_val_undef());
+    js_obj_set(o, "onerror", js_val_undef());
+    return o;
+}
+
+/* РћС‡РµСЂРµРґСЊ: СЃРЅР°С‡Р°Р»Р° РјРёРєСЂРѕР·Р°РґР°С‡Рё, Р·Р°С‚РµРј С‚Р°Р№РјРµСЂС‹ РІ РїРѕСЂСЏРґРєРµ РїРѕСЃС‚Р°РЅРѕРІРєРё. */
+static void js_run_jobs(void)
+{
+    int guard = 0;
+
+    while (guard++ < 400) {
+        if (s_job_count > 0u) {
+            js_job_t j = s_jobs[0];
+            unsigned i;
+            jsval_t r;
+
+            for (i = 1; i < s_job_count; ++i) s_jobs[i - 1u] = s_jobs[i];
+            --s_job_count;
+            r = js_call1(&s_rt, j.fn, j.arg);
+            if (j.derived >= 0) {
+                /* return РѕР±РµС‰Р°РЅРёСЏ РёР· РѕР±СЂР°Р±РѕС‚С‡РёРєР°: С†РµРїРѕС‡РєР° СЂР°Р·РІРѕСЂР°С‡РёРІР°РµС‚СЃСЏ,
+                 * Р° РЅРµ РїРµСЂРµРґР°С‘С‚СЃСЏ РєР°Рє РѕР±СЉРµРєС‚ (fetch().then(r => r.json())) */
+                int inner = prom_id_of(r);
+
+                if (inner >= 0 && inner < JS_PROM_MAX && s_prom[inner].used &&
+                    s_prom[inner].state)
+                    prom_settle(j.derived, s_prom[inner].state,
+                                s_prom[inner].value);
+                else
+                    prom_settle(j.derived, 1, r);
+            }
+            continue;
+        }
+        if (s_timer_count > 0u) {
+            jsval_t fn = s_timers[0];
+            unsigned i;
+
+            for (i = 1; i < s_timer_count; ++i) s_timers[i - 1u] = s_timers[i];
+            --s_timer_count;
+            (void)js_call0(&s_rt, fn);
+            continue;
+        }
+        break;
+    }
+}
+
+/* --- Object / Array / Symbol ------------------------------------------- */
+static void num_to_key(unsigned v, char *buf, unsigned cap)
+{
+    char tmp[12];
+    unsigned n = 0, i;
+
+    do { tmp[n++] = (char)('0' + v % 10u); v /= 10u; } while (v && n < sizeof tmp);
+    for (i = 0; i < n && i + 1u < cap; ++i) buf[i] = tmp[n - 1u - i];
+    buf[i] = '\0';
+}
+
+static jsval_t native_object_assign(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                    jsobj_t *a, unsigned n)
+{
+    jsval_t dst;
+    unsigned i;
+
+    (void)rt; (void)c; (void)t;
+    if (n < 1u || a->vals[0].type != JSV_OBJ) return js_val_undef();
+    dst = a->vals[0];
+    for (i = 1; i < n; ++i) {
+        jsval_t src = a->vals[i];
+        unsigned k;
+
+        if (src.type != JSV_OBJ || !src.obj) continue;
+        for (k = 0; k < src.obj->count; ++k)
+            js_obj_set_k(dst, src.obj->keys[k], src.obj->keylens[k],
+                         src.obj->vals[k]);
+    }
+    return dst;
+}
+
+static jsval_t native_this_value(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                                 unsigned n)
+{
+    (void)rt; (void)c; (void)a; (void)n;
+    return t ? *t : js_val_undef();
+}
+
+static jsval_t native_has_own(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                              unsigned n)
+{
+    jsval_t obj = t ? *t : js_val_undef();
+    const char *key;
+    unsigned klen = 0;
+
+    (void)rt; (void)c;
+    if (n < 1u) return js_val_bool(0);
+    if (a->vals[0].type == JSV_STR) {
+        key = a->vals[0].str;
+        klen = a->vals[0].str_len;
+    } else {
+        static char kb[64] = { 0x01 };
+
+        js_val_to_str(a->vals[0], kb, sizeof kb);
+        key = kb;
+        klen = (unsigned)js_strlen(kb);
+    }
+    if (obj.type != JSV_OBJ || !obj.obj) return js_val_bool(0);
+    for (unsigned i = 0; i < obj.obj->count; ++i) {
+        if (obj.obj->keylens[i] == klen &&
+            memcmp(obj.obj->keys[i], key, klen) == 0)
+            return js_val_bool(1);
+    }
+    return js_val_bool(0);
+}
+
+static jsval_t native_array_is_array(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                     jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 1u) return js_val_bool(0);
+    return js_val_bool(js_obj_is_array(a->vals[0]));
+}
+
+/* Массивный rest в деструктуризации: __arraySlice(arr, from) -> новый массив */
+static jsval_t native_array_rest(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a,
+                                 unsigned n)
+{
+    jsval_t out = js_obj_new();
+    uint32_t from = 0u, oi = 0u;
+
+    (void)rt; (void)c; (void)t;
+    js_obj_mark_array(out);
+    if (n >= 2u && a->vals[0].type == JSV_OBJ && a->vals[0].obj) {
+        if (a->vals[1].type == JSV_NUM && a->vals[1].num > 0.0)
+            from = (uint32_t)a->vals[1].num;
+        for (uint32_t i = 0; i < a->vals[0].obj->count; ++i) {
+            if (!key_is_index(a->vals[0].obj->keys[i],
+                              a->vals[0].obj->keylens[i]))
+                continue;
+            if (i < from) continue;
+            {
+                char kb[12];
+
+                num_to_key(oi, kb, sizeof kb);
+                js_obj_set_k(out, kb, (unsigned)js_strlen(kb),
+                             a->vals[0].obj->vals[i]);
+                ++oi;
+            }
+        }
+    }
+    return out;
+}
+
+static jsval_t native_array_from(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                 jsobj_t *a, unsigned n)
+{
+    jsval_t out = js_obj_new();
+
+    (void)rt; (void)c; (void)t;
+    js_obj_mark_array(out);
+    if (n >= 1u && a->vals[0].type == JSV_OBJ && a->vals[0].obj) {
+        jsobj_t *src = a->vals[0].obj;
+
+        for (unsigned i = 0; i < src->count; ++i) {
+            char kb[12];
+
+            num_to_key(i, kb, sizeof kb);
+            js_obj_set_k(out, kb, (unsigned)js_strlen(kb), src->vals[i]);
+        }
+    }
+    return out;
+}
+
+/* Array(n) / Array(a,b,c): РѕР±С‹С‡РЅР°СЏ С„СѓРЅРєС†РёСЏ-РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ */
+static jsval_t native_array_ctor(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                 jsobj_t *a, unsigned n)
+{
+    jsval_t out = js_obj_new();
+
+    (void)rt; (void)c; (void)t;
+    js_obj_mark_array(out);
+    if (n == 1u && a->vals[0].type == JSV_NUM && a->vals[0].num >= 0.0) {
+        unsigned cnt = (unsigned)a->vals[0].num;
+
+        for (unsigned i = 0; i < cnt && i < JS_OBJ_KEYS; ++i) {
+            char kb[12];
+
+            num_to_key(i, kb, sizeof kb);
+            js_obj_set_k(out, kb, (unsigned)js_strlen(kb), js_val_undef());
+        }
+        return out;
+    }
+    for (unsigned i = 0; i < n && i < JS_OBJ_KEYS; ++i) {
+        char kb[12];
+
+        num_to_key(i, kb, sizeof kb);
+        js_obj_set_k(out, kb, (unsigned)js_strlen(kb), a->vals[i]);
+    }
+    return out;
+}
+
+static jsval_t native_object_keys(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                  jsobj_t *a, unsigned n)
+{
+    jsval_t out = js_obj_new();
+    unsigned i, oi = 0;
+
+    (void)rt; (void)c; (void)t;
+    if (n < 1u || a->vals[0].type != JSV_OBJ || !a->vals[0].obj) return out;
+    for (i = 0; i < a->vals[0].obj->count; ++i) {
+        char kb[12];
+
+        num_to_key(oi, kb, sizeof kb);
+        js_obj_set_k(out, kb, (unsigned)js_strlen(kb),
+                     js_val_str(a->vals[0].obj->keys[i],
+                                a->vals[0].obj->keylens[i]));
+        ++oi;
+    }
+    return out;
+}
+
+static jsval_t native_object_define_property(jsrt_t *rt, jsenv_t *c,
+                                             jsval_t *t, jsobj_t *a,
+                                             unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n < 3u || a->vals[0].type != JSV_OBJ ||
+        a->vals[1].type != JSV_STR) return js_val_undef();
+    {
+        /* defineProperty(o, "k", {value: v}) вЂ” Р±РµСЂС‘Рј value, РѕСЃС‚Р°Р»СЊРЅРѕРµ РёРіРЅРѕСЂРёСЂСѓРµРј */
+        jsval_t desc = a->vals[2];
+        jsval_t v = js_val_undef();
+
+        if (desc.type == JSV_OBJ && desc.obj) {
+            unsigned k;
+
+            for (k = 0; k < desc.obj->count; ++k) {
+                if (desc.obj->keylens[k] == 5u &&
+                    desc.obj->keys[k][0] == 'v') {
+                    v = desc.obj->vals[k];
+                    break;
+                }
+            }
+        }
+        js_obj_set_k(a->vals[0], a->vals[1].str, a->vals[1].str_len, v);
+    }
+    return a->vals[0];
+}
+
+static jsval_t native_symbol(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                             jsobj_t *a, unsigned n)
+{
+    static unsigned seq;
+    char buf[24];
+    unsigned i = 0;
+    const char *pre = "Symbol(";
+
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    while (pre[i] && i + 1u < sizeof buf) { buf[i] = pre[i]; ++i; }
+    {
+        char nb[12];
+        unsigned j = 0;
+
+        num_to_key(seq++, nb, sizeof nb);
+        while (nb[j] && i + 2u < sizeof buf) buf[i++] = nb[j++];
+    }
+    buf[i++] = ')';
+    buf[i] = '\0';
+    return js_val_str(buf, i);
+}
+
+static int key_is_index(const char *k, unsigned kl)
+{
+    unsigned i;
+
+    if (!kl) return 0;
+    for (i = 0; i < kl; ++i)
+        if (k[i] < '0' || k[i] > '9') return 0;
+    return 1;
+}
+
+static jsval_t native_queue_microtask(jsrt_t *rt, jsenv_t *c, jsval_t *t,
+                                      jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    if (n >= 1u) js_queue_job(a->vals[0], js_val_undef(), -1);
+    return js_val_num(0.0);
+}
+
+/* --- РјРµС‚РѕРґС‹ РјР°СЃСЃРёРІР° ------------------------------------------------------- */
+static jsval_t arr_map(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t r = recv_of(t);
+    jsval_t out = js_obj_new();
+    unsigned i, oi = 0;
+
+    (void)c;
+    if (r.type != JSV_OBJ || !r.obj || n < 1u) return out;
+    for (i = 0; i < r.obj->count; ++i) {
+        jsval_t argv[3];
+        jsval_t res;
+        char kb[12];
+
+        if (!key_is_index(r.obj->keys[i], r.obj->keylens[i])) continue;
+        argv[0] = r.obj->vals[i];
+        argv[1] = js_val_num((double)oi);
+        argv[2] = r;
+        res = js_call_fn(rt, a->vals[0], js_val_undef(), argv, 3u);
+        num_to_key(oi, kb, sizeof kb);
+        js_obj_set_k(out, kb, (unsigned)js_strlen(kb), res);
+        ++oi;
+    }
+    return out;
+}
+
+static jsval_t arr_filter(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t r = recv_of(t);
+    jsval_t out = js_obj_new();
+    unsigned i, oi = 0;
+
+    (void)c;
+    if (r.type != JSV_OBJ || !r.obj || n < 1u) return out;
+    for (i = 0; i < r.obj->count; ++i) {
+        jsval_t argv[3];
+        jsval_t keep;
+        char kb[12];
+
+        if (!key_is_index(r.obj->keys[i], r.obj->keylens[i])) continue;
+        argv[0] = r.obj->vals[i];
+        argv[1] = js_val_num((double)oi);
+        argv[2] = r;
+        keep = js_call_fn(rt, a->vals[0], js_val_undef(), argv, 3u);
+        if (!(keep.type == JSV_BOOL && !keep.boolean)) {
+            num_to_key(oi, kb, sizeof kb);
+            js_obj_set_k(out, kb, (unsigned)js_strlen(kb), r.obj->vals[i]);
+            ++oi;
+        }
+    }
+    return out;
+}
+
+static jsval_t arr_forEach(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t r = recv_of(t);
+    unsigned i;
+
+    (void)c;
+    if (r.type != JSV_OBJ || !r.obj || n < 1u) return js_val_undef();
+    for (i = 0; i < r.obj->count; ++i) {
+        jsval_t argv[3];
+
+        if (!key_is_index(r.obj->keys[i], r.obj->keylens[i])) continue;
+        argv[0] = r.obj->vals[i];
+        argv[1] = js_val_num((double)i);
+        argv[2] = r;
+        (void)js_call_fn(rt, a->vals[0], js_val_undef(), argv, 3u);
+    }
+    return js_val_undef();
+}
+
+static jsval_t arr_reduce(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    jsval_t r = recv_of(t);
+    jsval_t acc = js_val_undef();
+    int have = 0;
+    unsigned i;
+
+    (void)c;
+    if (n >= 2u) { acc = a->vals[1]; have = 1; }
+    if (r.type != JSV_OBJ || !r.obj || n < 1u) return acc;
+    for (i = 0; i < r.obj->count; ++i) {
+        jsval_t argv[4];
+
+        if (!key_is_index(r.obj->keys[i], r.obj->keylens[i])) continue;
+        if (!have) { acc = r.obj->vals[i]; have = 1; continue; }
+        argv[0] = acc;
+        argv[1] = r.obj->vals[i];
+        argv[2] = js_val_num((double)i);
+        argv[3] = r;
+        acc = js_call_fn(rt, a->vals[0], js_val_undef(), argv, 4u);
+    }
+    return acc;
+}
+
+/* ---- Map / Set ---------------------------------------------------------- */
+static jsval_t map_key_of(const jsval_t *v)
+{
+    if (v->type == JSV_STR) return *v;
+    if (v->type == JSV_NUM) { char b[48]; js_val_to_str(*v, b, sizeof b); return js_val_str(b, (unsigned)js_strlen(b)); }
+    /* объект/функция как ключ: заглушка — строковое представление по адресу */
+    return js_val_str("[object MapKey]", 14u);
+}
+
+static jsval_t native_map_get(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return js_val_undef();
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        return js_obj_get(*t, k.str);
+    }
+}
+
+static jsval_t native_map_set(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return *t;
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        jsval_t v = (n >= 2u) ? a->vals[1] : js_val_undef();
+        js_obj_set(*t, k.str ? k.str : "", v);
+    }
+    return *t;
+}
+
+static jsval_t native_map_has(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return js_val_bool(0);
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        return js_val_bool(js_obj_get(*t, k.str ? k.str : "").type != JSV_UNDEF);
+    }
+}
+
+static jsval_t native_map_delete(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return js_val_bool(0);
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        js_obj_set(*t, k.str ? k.str : "", js_val_undef());
+    }
+    return js_val_bool(1);
+}
+
+static jsval_t native_map_size(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    unsigned cnt = 0;
+    (void)rt; (void)c; (void)a; (void)n;
+    if (t && t->type == JSV_OBJ && t->obj) cnt = t->obj->count;
+    return js_val_num((double)cnt);
+}
+
+static jsval_t native_map_ctor(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    {
+        jsval_t m = js_obj_new();
+
+        m.obj->is_map = 1;
+        js_obj_set(m, "set", js_func_native(native_map_set));
+        js_obj_set(m, "get", js_func_native(native_map_get));
+        js_obj_set(m, "has", js_func_native(native_map_has));
+        js_obj_set(m, "delete", js_func_native(native_map_delete));
+        js_obj_set(m, "size", js_func_native(native_map_size));
+        if (n >= 1u && a->vals[0].type == JSV_OBJ && a->vals[0].obj) {
+            jsobj_t *src = a->vals[0].obj;
+            for (unsigned i = 0; i + 1u < src->count; i += 2u) {
+                jsval_t k = map_key_of(&src->vals[i]);
+                js_obj_set(m, k.str ? k.str : "", src->vals[i + 1u]);
+            }
+        }
+        return m;
+    }
+}
+
+static jsval_t native_set_add(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t native_set_has(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+static jsval_t native_set_size(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n);
+
+static jsval_t native_set_ctor(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t;
+    {
+        jsval_t se = js_obj_new();
+
+        se.obj->is_map = 2;
+        js_obj_set(se, "add", js_func_native(native_set_add));
+        js_obj_set(se, "has", js_func_native(native_set_has));
+        js_obj_set(se, "size", js_func_native(native_set_size));
+        if (n >= 1u && a->vals[0].type == JSV_OBJ && a->vals[0].obj) {
+            jsobj_t *src = a->vals[0].obj;
+            for (unsigned i = 0; i < src->count; ++i) {
+                jsval_t k = map_key_of(&src->vals[i]);
+                js_obj_set(se, k.str ? k.str : "", js_val_bool(1));
+            }
+        }
+        return se;
+    }
+}
+
+static jsval_t native_set_add(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return js_val_undef();
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        js_obj_set(*t, k.str ? k.str : "", js_val_bool(1));
+    }
+    return *t;
+}
+
+static jsval_t native_set_has(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c;
+    if (!t || t->type != JSV_OBJ || n < 1u) return js_val_bool(0);
+    {
+        jsval_t k = map_key_of(&a->vals[0]);
+        return js_val_bool(js_obj_get(*t, k.str ? k.str : "").type != JSV_UNDEF);
+    }
+}
+
+static jsval_t native_set_size(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    unsigned cnt = 0;
+    (void)rt; (void)c; (void)a; (void)n;
+    if (t && t->type == JSV_OBJ && t->obj) cnt = t->obj->count;
+    return js_val_num((double)cnt);
+}
+
+
+static void register_stdlib(jsenv_t *env)
+{
+    /* document */
+    jsval_t document = js_obj_new();
+    js_obj_set(document, "getElementById", js_func_native(native_get_element_by_id));
+    js_obj_set(document, "createElement", js_func_native(native_create_element));
+    js_obj_set(document, "getElementsByTagName", js_func_native(native_get_by_tag));
+    js_obj_set(document, "getElementsByName", js_func_native(native_get_by_name));
+    js_obj_set(document, "write", js_func_native(native_document_write));
+    js_obj_set(document, "writeln", js_func_native(native_document_write));
+    js_obj_set(document, "addEventListener", js_func_native(native_add_listener));
+    js_obj_set(document, "removeEventListener", js_func_native(native_noop));
+    js_obj_set(document, "attachEvent", js_func_native(native_noop));
+    js_obj_set(document, "open", js_func_native(native_noop));
+    js_obj_set(document, "close", js_func_native(native_noop));
+    js_obj_set(document, "createTextNode", js_func_native(native_create_text));
+    js_obj_set(document, "cookie", js_val_str("", 0u));
+    js_obj_set(document, "domain", js_val_str("", 0u));
+    js_obj_set(document, "readyState", js_val_str("complete", 8u));
+    /* body Рё html вЂ” СЂРµР°Р»СЊРЅС‹Рµ СЌР»РµРјРµРЅС‚С‹: appendChild РґРѕР»Р¶РµРЅ РєСѓРґР°-С‚Рѕ РІРµСЃС‚Рё */
+    {
+        int bslot = el_alloc();
+        int hslot = el_alloc();
+
+        if (hslot >= 0) {
+            cstr_copy(s_els[hslot].tag, sizeof(s_els[hslot].tag), "html");
+            js_obj_set(document, "documentElement", el_val(hslot));
+        }
+        if (bslot >= 0) {
+            cstr_copy(s_els[bslot].tag, sizeof(s_els[bslot].tag), "body");
+            js_obj_set(document, "body", el_val(bslot));
+            if (hslot >= 0) el_append(hslot, bslot);
+        }
+    }
+    js_obj_set(document, "documentElement", js_val_null());
+    js_obj_set(document, "forms", forms_snapshot());
+    js_obj_set(document, "images", images_snapshot());
+    js_env_set_obj(env, "document", document);
+
+    /* window */
+    jsval_t window = js_obj_new();
+    js_obj_set(window, "document", document);
+    js_obj_set(window, "addEventListener", js_func_native(native_add_listener));
+    js_obj_set(window, "removeEventListener", js_func_native(native_noop));
+    js_obj_set(window, "attachEvent", js_func_native(native_noop));
+    js_obj_set(window, "setTimeout", js_func_native(native_set_timeout));
+    js_obj_set(window, "setInterval", js_func_native(native_set_timeout));
+    js_obj_set(window, "clearTimeout", js_func_native(native_noop));
+    js_obj_set(window, "clearInterval", js_func_native(native_noop));
+    js_obj_set(window, "requestAnimationFrame", js_func_native(native_set_timeout));
+    js_obj_set(window, "alert", js_func_native(native_alert));
+    js_obj_set(window, "confirm", js_func_native(native_noop));
+    js_obj_set(window, "prompt", js_func_native(native_noop));
+    js_obj_set(window, "open", js_func_native(native_noop));
+    js_obj_set(window, "close", js_func_native(native_noop));
+    js_obj_set(window, "scrollTo", js_func_native(native_noop));
+    js_obj_set(window, "scrollBy", js_func_native(native_noop));
+    js_obj_set(window, "print", js_func_native(native_noop));
+    js_obj_set(window, "innerWidth", js_val_num(900.0));
+    js_obj_set(window, "innerHeight", js_val_num(600.0));
+    js_obj_set(window, "devicePixelRatio", js_val_num(1.0));
+    js_obj_set(window, "location", js_obj_new());
+    js_obj_set(window, "navigator", js_obj_new());
+    js_env_set_obj(env, "window", window);
+    js_env_set_obj(env, "self", window);
+    js_env_set_obj(env, "top", window);
+    js_env_set_obj(env, "parent", window);
+    js_env_set_obj(env, "globalThis", window);
+    js_set_global_object(window);
+
+    /* navigator */
+    jsval_t nav = js_obj_get(window, "navigator");
+    js_obj_set(nav, "userAgent", js_val_str("ByteBrowser/1.0", 15u));
+    js_obj_set(nav, "appName", js_val_str("ByteBrowser", 11u));
+    js_obj_set(nav, "appVersion", js_val_str("1.0", 3u));
+    js_obj_set(nav, "platform", js_val_str("ByteOS", 6u));
+    js_obj_set(nav, "language", js_val_str("en-US", 5u));
+    js_obj_set(nav, "cookieEnabled", js_val_bool(0));
+    js_obj_set(nav, "onLine", js_val_bool(1));
+
+    /* Math */
+    jsval_t math = js_obj_new();
+    js_obj_set(math, "floor",  js_func_native(math_floor));
+    js_obj_set(math, "ceil",   js_func_native(math_ceil));
+    js_obj_set(math, "round",  js_func_native(math_round));
+    js_obj_set(math, "abs",    js_func_native(math_abs));
+    js_obj_set(math, "sqrt",   js_func_native(math_sqrt));
+    js_obj_set(math, "trunc",  js_func_native(math_trunc));
+    js_obj_set(math, "min",    js_func_native(math_min));
+    js_obj_set(math, "max",    js_func_native(math_max));
+    js_obj_set(math, "pow",    js_func_native(math_pow));
+    js_obj_set(math, "random", js_func_native(math_random));
+    js_obj_set(math, "PI",     js_val_num(3.14159265358979));
+    js_obj_set(math, "E",      js_val_num(2.71828182845905));
+    js_env_set_obj(env, "Math", math);
+
+    /* JSON */
+    jsval_t json = js_obj_new();
+    js_obj_set(json, "parse",     js_func_native(native_json_parse));
+    js_obj_set(json, "stringify", js_func_native(native_json_stringify));
+    js_env_set_obj(env, "JSON", json);
+
+    /* simple globals */
+    js_env_set_obj(env, "parseInt",    js_func_native(global_parseInt));
+    js_env_set_obj(env, "parseFloat",  js_func_native(global_parseFloat));
+    js_env_set_obj(env, "isNaN",       js_func_native(global_isNaN));
+    js_env_set_obj(env, "String",      js_func_native(global_String));
+    js_env_set_obj(env, "Number",      js_func_native(global_Number));
+    js_env_set_obj(env, "Boolean",     js_func_native(global_Boolean));
+    js_env_set_obj(env, "encodeURIComponent", js_func_native(global_encodeURI));
+    js_env_set_obj(env, "decodeURIComponent", js_func_native(global_String));
+    js_env_set_obj(env, "escape",      js_func_native(global_encodeURI));
+    js_env_set_obj(env, "unescape",    js_func_native(global_String));
+    js_env_set_obj(env, "setTimeout",  js_func_native(native_set_timeout));
+    js_env_set_obj(env, "setInterval", js_func_native(native_set_timeout));
+    js_env_set_obj(env, "clearTimeout",js_func_native(native_noop));
+    js_env_set_obj(env, "clearInterval",js_func_native(native_noop));
+    js_env_set_obj(env, "alert",       js_func_native(native_alert));
+    js_env_set_obj(env, "requestAnimationFrame", js_func_native(native_set_timeout));
+    js_env_set_obj(env, "addEventListener", js_func_native(native_add_listener));
+    js_env_set_obj(env, "Location",    js_val_num(0.0));
+    js_env_set_obj(env, "Image",       js_func_native(native_create_element));
+    js_env_set_obj(env, "Option",      js_func_native(native_create_element));
+    js_env_set_obj(env, "XMLHttpRequest", js_func_native(native_xhr));
+    js_env_set_obj(env, "localStorage", js_obj_new());
+    js_env_set_obj(env, "sessionStorage", js_obj_new());
+    js_env_set_obj(env, "history",     js_obj_new());
+
+    /* Object */
+    {
+        jsval_t object = js_obj_new();
+
+        js_obj_set(object, "assign",
+                   js_func_native(native_object_assign));
+        js_obj_set(object, "keys", js_func_native(native_object_keys));
+        js_obj_set(object, "defineProperty",
+                   js_func_native(native_object_define_property));
+        js_obj_set(object, "create", js_func_native(native_object_assign));
+        {
+            jsval_t proto = js_obj_new();
+
+            js_obj_set(proto, "hasOwnProperty",
+                       js_func_native(native_has_own));
+            js_obj_set(proto, "isPrototypeOf", js_func_native(native_noop));
+            js_obj_set(proto, "valueOf", js_func_native(native_this_value));
+            js_obj_set(proto, "toString", js_func_native(native_this_value));
+            js_obj_set(object, "prototype", proto);
+        }
+        js_env_set_obj(env, "Object", object);
+    }
+
+    /* Array: РјР°СЃСЃРёРІС‹ РІ РґРІРёР¶РєРµ вЂ” СЌС‚Рѕ РѕР±СЉРµРєС‚С‹ СЃ С‡РёСЃР»РѕРІС‹РјРё РєР»СЋС‡Р°РјРё */
+    {
+        jsval_t array = js_obj_new();
+        jsval_t actx = js_obj_new();
+
+        js_obj_set(array, "isArray", js_func_native(native_array_is_array));
+        js_obj_set(array, "from", js_func_native(native_array_from));
+        js_obj_set(array, "of", js_func_native(native_array_ctor));
+        js_obj_set(array, "__new", js_func_native(native_array_ctor));
+        js_obj_set(array, "__call", js_func_native(native_array_ctor));
+        js_obj_set(array, "prototype", actx);
+        js_env_set_obj(env, "Array", array);
+        js_env_set_obj(env, "__arraySlice", js_func_native(native_array_rest));
+    }
+
+    /* Promise: РѕР±СЉРµРєС‚ СЃРѕ СЃС‚Р°С‚РёРєР°РјРё + __new РґР»СЏ new Promise(...) */
+    {
+        jsval_t promise = js_obj_new();
+
+        js_obj_set(promise, "__new", js_func_native(native_promise_ctor));
+        js_obj_set(promise, "resolve",
+                   js_func_native(native_promise_static_resolve));
+        js_obj_set(promise, "reject",
+                   js_func_native(native_promise_static_reject));
+        js_env_set_obj(env, "Promise", promise);
+    }
+
+    js_env_set_obj(env, "fetch", js_func_native(native_fetch));
+    js_env_set_obj(env, "Symbol", js_func_native(native_symbol));
+    js_env_set_obj(env, "queueMicrotask",
+                   js_func_native(native_queue_microtask));
+
+    /* Map / Set */
+    {
+        jsval_t map = js_obj_new();
+        jsval_t set = js_obj_new();
+
+        js_obj_set(map, "__new", js_func_native(native_map_ctor));
+        js_obj_set(map, "set", js_func_native(native_map_set));
+        js_obj_set(map, "get", js_func_native(native_map_get));
+        js_obj_set(map, "has", js_func_native(native_map_has));
+        js_obj_set(map, "delete", js_func_native(native_map_delete));
+        js_obj_set(map, "size", js_func_native(native_map_size));
+        js_obj_set(set, "__new", js_func_native(native_set_ctor));
+        js_obj_set(set, "add", js_func_native(native_set_add));
+        js_obj_set(set, "has", js_func_native(native_set_has));
+        js_obj_set(set, "size", js_func_native(native_set_size));
+        js_env_set_obj(env, "Map", map);
+        js_env_set_obj(env, "Set", set);
+    }
+}
+
+
+
+/* ------------------------------------------------------------------ */
+/* Private engine stack                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Parser and evaluator recurse; on real Google scripts their nesting far
+ * exceeds what the 16 KiB user stack can hold, which killed the browser
+ * with #PF (cr2 just under the stack base). Run js_run_impl on this
+ * dedicated 128 KiB stack instead. Static with a sentinel: js.plib has
+ * no mapped .bss on load. */
+/* 128 РљР‘ РЅРµ С…РІР°С‚Р°Р»Рѕ: РєР°РґСЂ eval_node_impl в‰¤4 РљР‘ (Р±РѕР»СЊС€РѕР№ СЃР»РѕРєР°Р» + stack probing),
+ * РїСЂРё JS_EVAL_MAX_DEPTH=128 СЌС‚Рѕ в‰€550 РљР‘ в†’ СЃРµРіС„РѕР»С‚ РїСЂРё РіР»СѓР±РѕРєРѕР№ СЂРµРєСѓСЂСЃРёРё. */
+static char s_js_engine_stack[768u * 1024u] = { 0x01 };
+
+#if defined(__x86_64__)
+/* js_stack_call(fn, arg, stack_top): switch RSP to a private stack, call
+ * fn(arg), restore. SysV x86_64: integer/pointer returns come back in RAX. */
+__asm__(
+    ".text\n"
+    ".globl js_stack_call\n"
+    ".hidden js_stack_call\n"
+    "js_stack_call:\n"
+    "  push %rbp\n"
+    "  push %rbx\n"
+    "  mov  %rsp, %rbp\n"
+    "  mov  %rdi, %rbx\n"      /* fn */
+    "  mov  %rdx, %rsp\n"      /* switch to the private stack */
+    "  and  $-16, %rsp\n"      /* ABI: 16-byte alignment at call */
+    "  mov  %rsi, %rdi\n"      /* arg -> first param */
+    "  call *%rbx\n"
+    "  mov  %rbp, %rsp\n"      /* back to the caller stack */
+    "  pop  %rbx\n"
+    "  pop  %rbp\n"
+    "  ret\n"
+);
+extern int js_stack_call(void *fn, void *arg, void *stack_top);
+#define JS_HAVE_STACK_SWITCH 1
+#endif
+
+typedef struct {
+    const char *src;
+    unsigned    len;
+    char       *out;
+    unsigned    out_cap;
+} js_run_args_t;
+
+static int js_run_impl_inner(const char *src, unsigned len, char *out,
+                             unsigned out_cap);
+
+static int js_run_entry(void *argp)
+{
+    js_run_args_t *a = (js_run_args_t *)argp;
+    return js_run_impl_inner(a->src, a->len, a->out, a->out_cap);
+}
+
+/* ------------------------------------------------------------------ */
+/* ABI entry points                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Standard library bindings live in a dedicated PARENT environment so the
+ * user's global scope keeps all 40 slots for page variables. */
+static jsenv_t s_stdlib_env = { .parent = 0, .names = {"\x03"}, .nlen = {1u}, .count = 0 };
+
+__attribute__((visibility("default"))) void js_dom_set_doc_impl(const char *prop, const char *val);
+
+
+/* --- import/export: СЂРµР¶РёРј ESM ------------------------------------------
+ * РџРѕР»РЅРѕС†РµРЅРЅС‹С… РјРѕРґСѓР»РµР№ СЃ РіСЂР°С„РѕРј Р·Р°РІРёСЃРёРјРѕСЃС‚РµР№ Сѓ РЅР°СЃ РЅРµС‚, РЅРѕ Р±Р°РЅРґР»С‹ С‡Р°СЃС‚Рѕ
+ * РїРёС€СѓС‚ СЃ `export`/`import` РІ РѕРґРёРЅ С„Р°Р№Р». Р’С‹СЂРµР·Р°РµРј СЌС‚Рё РєР»СЋС‡РµРІС‹Рµ СЃР»РѕРІР°,
+ * С‡С‚РѕР±С‹ РєРѕРґ С…РѕС‚СЏ Р±С‹ РёСЃРїРѕР»РЅРёР»СЃСЏ РІ РѕР±С‰РµРј РіР»РѕР±Р°Р»СЊРЅРѕРј РєРѕРЅС‚РµРєСЃС‚Рµ. */
+static int mod_word_at(const char *s, unsigned len, unsigned i, const char *w)
+{
+    unsigned k = 0;
+
+    while (w[k]) {
+        if (i + k >= len || s[i + k] != w[k]) return 0;
+        ++k;
+    }
+    if (i + k < len) {
+        char c = s[i + k];
+
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '$')
+            return 0;
+    }
+    return 1;
+}
+
+/* Р’РѕР·РІСЂР°С‰Р°РµС‚ 1, РµСЃР»Рё РёСЃС…РѕРґРЅРёРє Р±С‹Р» РїРµСЂРµРїРёСЃР°РЅ РІ out (len -> *out_len). */
+static int mod_strip(const char *src, unsigned len, char *out, unsigned cap,
+                     unsigned *out_len)
+{
+    unsigned i = 0, o = 0;
+    int stmt_start = 1, found = 0;
+
+    while (i < len && o + 2u < cap) {
+        if (stmt_start) {
+            unsigned j = i;
+
+            while (j < len && (src[j] == ' ' || src[j] == '\t' ||
+                               src[j] == '\r' || src[j] == '\n'))
+                ++j;
+            if (src[j] == '/' && j + 1u < len && src[j + 1u] == '/') {
+                while (j < len && src[j] != '\n') ++j;
+            } else if (src[j] == '/' && j + 1u < len && src[j + 1u] == '*') {
+                j += 2u;
+                while (j + 1u < len && !(src[j] == '*' && src[j + 1u] == '/')) ++j;
+                j += 2u;
+            } else if (mod_word_at(src, len, j, "import") &&
+                       !(j + 6u < len && src[j + 6u] == '(')) {
+                /* import ... ; вЂ” СЃС‚СЂРѕРєР° С†РµР»РёРєРѕРј */
+                o += 0u;
+                while (j < len && src[j] != ';') ++j;
+                if (j < len) ++j;
+                i = j;
+                found = 1;
+                continue;
+            } else if (mod_word_at(src, len, j, "export")) {
+                j += 6u;
+                while (j < len && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n')) ++j;
+                if (mod_word_at(src, len, j, "default")) {
+                    j += 7u;
+                    while (j < len && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n')) ++j;
+                }
+                if (src[j] == '{') {          /* export {a, b}; вЂ” РІС‹Р±СЂР°СЃС‹РІР°РµРј */
+                    while (j < len && src[j] != ';') ++j;
+                    if (j < len) ++j;
+                    i = j;
+                    found = 1;
+                    continue;
+                }
+                i = j;
+                found = 1;
+                stmt_start = 1;
+                continue;
+            }
+        }
+        {
+            char c = src[i++];
+
+            out[o++] = c;
+            stmt_start = (c == ';' || c == '}' || c == '{' || c == '\n');
+        }
+    }
+    out[o] = '\0';
+    *out_len = o;
+    return found;
+}
+
+static void ensure_env(void)
+{
+    if (s_env == (jsenv_t *)0x1) {
+        register_stdlib(&s_stdlib_env);
+        s_env = js_env_new(&s_rt);
+        s_env->parent = &s_stdlib_env;
+    }
+    s_inited = 1;
+}
+
+__attribute__((visibility("default"))) int js_run_impl(const char *src, unsigned len, char *out, unsigned out_cap)
+{
+#if defined(JS_HAVE_STACK_SWITCH)
+    js_run_args_t a;
+    a.src = src; a.len = len; a.out = out; a.out_cap = out_cap;
+    return js_stack_call((void *)js_run_entry, &a,
+                         s_js_engine_stack + sizeof(s_js_engine_stack));
+#else
+    return js_run_impl_inner(src, len, out, out_cap);
+#endif
+}
+
+static int js_run_impl_inner(const char *src, unsigned len, char *out,
+                             unsigned out_cap)
+{
+    jsparser_t ps;
+    jsnode_t *root;
+    int ctrl = 0;
+    jsval_t r;
+
+    if (!src || !out || out_cap == 0u) return -1;
+    ensure_env();
+    /* __result РЅРµ РґРѕР»Р¶РµРЅ СѓС‚РµРєР°С‚СЊ РјРµР¶РґСѓ Р·Р°РїСѓСЃРєР°РјРё СЃРєСЂРёРїС‚РѕРІ */
+    js_env_set_named(s_env, "__result", 8u, js_val_undef());
+    if (len == 0u) { out[0] = '\0'; return 0; }
+
+    s_rt.threw = 0;
+    s_rt.call_depth = 0;
+    s_rt.eval_depth = 0;
+    s_rt.ops = 0;
+    s_job_count = 0u;
+    s_timer_count = 0u;
+    s_doc_write_len = 0u;
+    s_doc_write[0] = '\0';
+
+    /* ESM-Р±Р°РЅРґР»С‹: РІС‹СЂРµР·Р°РµРј import/export, РёРЅР°С‡Рµ РїР°СЂСЃРµСЂ РѕС‚РєР°Р·С‹РІР°РµС‚СЃСЏ С†РµР»РёРєРѕРј */
+    {
+        static char modbuf[256 * 1024] = { 0x01 };
+        unsigned mlen = 0;
+
+        if (mod_strip(src, len, modbuf, sizeof modbuf, &mlen) && mlen > 0u) {
+            src = modbuf;
+            len = mlen;
+        }
+    }
+    if (s_pool_used == 0xFFFFFFFFu) s_pool_used = 0u;
+    /* РѕСЃС‚Р°РµРј Р·Р°РїР°СЃ РЅР° РѕРґРёРЅ СЃРєСЂРёРїС‚: РµСЃР»Рё РјРµСЃС‚Р° РјР°Р»Рѕ вЂ” С‡РёС‚Р°РµРј СЃС‚СЂР°РЅРёС†Сѓ Р·Р°РЅРѕРІРѕ */
+    if (JS_POOL_SIZE - s_pool_used < (256u * 1024u)) s_pool_used = 0u;
+    jsparser_init(&ps, src, len, s_script_pool + s_pool_used,
+                  (unsigned)JS_POOL_SIZE - s_pool_used);
+    root = jsparser_parse_program(&ps);
+    s_pool_used += ps.pool_used;
+    if (!root || ps.err) {
+        /* surface the parse error to the host for diagnostics. ps.err also
+         * catches pool overflow: node_new() then hands out sink nodes, so
+         * the parser cannot crash, but the program must not be evaluated. */
+        unsigned k = 0;
+        const char *msg = ps.err ? ps.err : "syntax error";
+        while (msg[k] && k + 1u < out_cap) { out[k] = msg[k]; ++k; }
+        /* РЅРѕРјРµСЂ СЃС‚СЂРѕРєРё РѕС€РёР±РєРё: Р±РµР· РЅРµРіРѕ РІ Р±Р°РЅРґР»РµРµ РЅРµ РЅР°Р№С‚Рё РјРµСЃС‚Рѕ */
+        {
+            unsigned line = ps.tok.line ? ps.tok.line : (ps.prev_line + 1u);
+            char nb[12];
+            unsigned nn = 0, t2 = line;
+
+            if (k + 8u < out_cap) {
+                out[k++] = ' ';
+                out[k++] = '@';
+                out[k++] = 'L';
+                do { nb[nn++] = (char)('0' + t2 % 10u); t2 /= 10u; } while (t2 && nn < sizeof nb);
+                while (nn && k + 1u < out_cap) out[k++] = nb[--nn];
+            }
+            if (k + 8u < out_cap) {
+                unsigned c2 = ps.tok.col;
+
+                out[k++] = ':';
+                out[k++] = 'C';
+                nn = 0;
+                do { nb[nn++] = (char)('0' + c2 % 10u); c2 /= 10u; } while (c2 && nn < sizeof nb);
+                while (nn && k + 1u < out_cap) out[k++] = nb[--nn];
+            }
+        }
+        out[k] = '\0';
+        return -1;
+    }
+
+    js_ast_set_range(s_script_pool, (unsigned)sizeof(s_script_pool));
+    r = js_eval(&s_rt, s_env, root, &ctrl);
+    /* Promise.then, queueMicrotask Рё setTimeout РёСЃРїРѕР»РЅСЏСЋС‚СЃСЏ РїРѕСЃР»Рµ СЃРєСЂРёРїС‚Р°:
+     * СЃРЅР°С‡Р°Р»Р° РјРёРєСЂРѕР·Р°РґР°С‡Рё, Р·Р°С‚РµРј С‚Р°Р№РјРµСЂС‹. */
+    if (!s_rt.threw) {
+        js_run_jobs();
+        /* С…РѕСЃС‚Сѓ Рё С‚РµСЃС‚Р°Рј: РµСЃР»Рё СЃРєСЂРёРїС‚ Р·Р°РІС‘Р» __result, РѕС‚РґР°С‘Рј РµРіРѕ вЂ” РѕРЅ
+         * РјРѕР¶РµС‚ Р±С‹С‚СЊ РѕР±РЅРѕРІР»С‘РЅ Р°СЃРёРЅС…СЂРѕРЅРЅРѕ РёР· Promise/timer. */
+        {
+            jsval_t rr = js_env_get_named(s_env, "__result", 8u);
+
+            if (rr.type != JSV_UNDEF) r = rr;
+        }
+    }
+
+    if (s_rt.threw) {
+        /* uncaught exception: Р·Р°РїРёСЃС‹РІР°РµРј Р·РЅР°С‡РµРЅРёРµ РёСЃРєР»СЋС‡РµРЅРёСЏ РІ out РґР»СЏ РґРёР°РіРЅРѕСЃС‚РёРєРё */
+        jsval_t tv = s_rt.throw_val;
+
+        s_rt.threw = 0;
+        out[0] = 'E'; out[1] = 'R'; out[2] = 'R'; out[3] = ':'; out[4] = ' ';
+        out[5] = '\0';
+        if (out_cap > 8u) {
+            char tmp[256];
+
+            js_val_to_str(tv, tmp, sizeof tmp);
+            {
+                unsigned k = 5, j = 0;
+
+                while (tmp[j] && k + 1u < out_cap) out[k++] = tmp[j++];
+                out[k] = '\0';
+            }
+        }
+        return -2;
+    }
+
+    js_val_to_str(r, out, out_cap);
+
+    /* scripts may set document.title directly on the document object:
+     * sync it into the doc-state so the host can read the new title */
+    if (s_env && s_env->parent) {
+        jsenv_t *std = s_env->parent;
+        for (unsigned i = 0; i < std->count; ++i) {
+            if (std->nlen[i] == 8u && memcmp(std->names[i], "document", 8u) == 0 &&
+                std->slots[i].type == JSV_OBJ && std->slots[i].obj) {
+                for (unsigned j = 0; j < std->slots[i].obj->count; ++j) {
+                    if (std->slots[i].obj->keylens[j] == 5u &&
+                        memcmp(std->slots[i].obj->keys[j], "title", 5u) == 0 &&
+                        std->slots[i].obj->vals[j].type == JSV_STR) {
+                        js_dom_set_doc_impl("title",
+                                            std->slots[i].obj->vals[j].str);
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Set a global host variable to a string/number before running JS.
+ * Name and value are copied into the engine arena so the binding survives
+ * across runs. */
+__attribute__((visibility("default"))) int js_set_global_str_impl(const char *name, const char *value)
+{
+    ensure_env();
+    if (!s_env) return -1;
+    js_env_set_str(s_env, name, value);
+    return 0;
+}
+
+__attribute__((visibility("default"))) int js_set_global_num_impl(const char *name, double value)
+{
+    ensure_env();
+    if (!s_env) return -1;
+    js_env_set_num(s_env, name, value);
+    return 0;
+}
+
+__attribute__((visibility("default"))) void js_bind_host_impl(void *ctx, const char *name)
+{
+    (void)ctx; (void)name;
+    /* host callbacks are wired by the caller directly into its own table;
+     * this entry exists so the ABI is symmetric with native bindings. */
+    js_set_global_num_impl("__host_bound", 1.0);
+}
+
+/* --- DOM registry ABI ---------------------------------------------------- */
+
+__attribute__((visibility("default"))) void js_dom_reset_impl(void)
+{
+    for (int i = 0; i < JS_DOM_ELS; ++i) s_els[i].used = 0;
+    js_arena_reset();
+    if (s_env != (jsenv_t *)0x1) js_env_reset(s_env);
+    ensure_env();
+    s_stdlib_env.count = 0;
+    s_stdlib_env.parent = 0;
+    register_stdlib(&s_stdlib_env);  /* rebuild the builtins */
+    s_doc_title[0] = '\0';
+    s_doc_href[0] = '\0';
+    s_doc_write[0] = '\0';
+    s_doc_write_len = 0u;
+    js_recv_reset();
+    s_rt.threw = 0;
+    s_rt.call_depth = 0;
+}
+
+__attribute__((visibility("default"))) int js_dom_add_el_impl(const char *id, const char *tag,
+                                                              const char *name,
+                                                              const char *value,
+                                                              const char *text,
+                                                              const char *href,
+                                                              const char *title)
+{
+    ensure_env();
+    jsdom_el_t *e = 0;
+    if (id && id[0]) {
+        e = el_by_id(id, (unsigned)js_strlen(id));
+        if (!e) {
+            int slot = el_alloc();
+            if (slot < 0) return -1;
+            e = &s_els[slot];
+        }
+    } else {
+        int slot = el_alloc();
+        if (slot < 0) return -1;
+        e = &s_els[slot];
+    }
+    cstr_copy(e->id,   sizeof(e->id),   id);
+    cstr_copy(e->tag,  sizeof(e->tag),  tag);
+    cstr_copy(e->name, sizeof(e->name), name);
+    cstr_copy(e->value,sizeof(e->value),value);
+    cstr_copy(e->text, sizeof(e->text), text);
+    cstr_copy(e->href, sizeof(e->href), href);
+    cstr_copy(e->title,sizeof(e->title),title);
+    return (int)(e - s_els);
+}
+
+__attribute__((visibility("default"))) int js_dom_get_str_impl(const char *id, const char *prop,
+                                                               char *out, unsigned cap)
+{
+    jsdom_el_t *e;
+    if (!id || !prop || !out || cap == 0u) return -1;
+    e = el_by_id(id, (unsigned)js_strlen(id));
+    if (!e) return -1;
+    if (!strcmp(prop, "value"))      { cstr_copy(out, cap, e->value); return 0; }
+    if (!strcmp(prop, "innerHTML") ||
+        !strcmp(prop, "textContent")){ cstr_copy(out, cap, e->text);  return 0; }
+    if (!strcmp(prop, "title"))      { cstr_copy(out, cap, e->title); return 0; }
+    if (!strcmp(prop, "href"))       { cstr_copy(out, cap, e->href);  return 0; }
+    if (!strcmp(prop, "src"))        { cstr_copy(out, cap, e->src);   return 0; }
+    if (!strcmp(prop, "name"))       { cstr_copy(out, cap, e->name);  return 0; }
+    return -1;
+}
+
+__attribute__((visibility("default"))) int js_dom_set_str_impl(const char *id, const char *prop,
+                                                               const char *val)
+{
+    jsdom_el_t *e;
+    if (!id || !prop) return -1;
+    e = el_by_id(id, (unsigned)js_strlen(id));
+    if (!e) return -1;
+    if (!strcmp(prop, "value"))      { cstr_copy(e->value, sizeof(e->value), val); return 0; }
+    if (!strcmp(prop, "innerHTML") ||
+        !strcmp(prop, "textContent")){ cstr_copy(e->text, sizeof(e->text), val);  return 0; }
+    if (!strcmp(prop, "title"))      { cstr_copy(e->title, sizeof(e->title), val); return 0; }
+    if (!strcmp(prop, "href"))       { cstr_copy(e->href, sizeof(e->href), val);  return 0; }
+    if (!strcmp(prop, "src"))        { cstr_copy(e->src, sizeof(e->src), val);    return 0; }
+    return -1;
+}
+
+__attribute__((visibility("default"))) void js_dom_set_doc_impl(const char *prop, const char *val)
+{
+    if (!prop) return;
+    if (!strcmp(prop, "title")) cstr_copy(s_doc_title, sizeof(s_doc_title), val);
+    else if (!strcmp(prop, "href")) cstr_copy(s_doc_href, sizeof(s_doc_href), val);
+}
+
+__attribute__((visibility("default"))) int js_dom_get_doc_impl(const char *prop, char *out, unsigned cap)
+{
+    if (!prop || !out || cap == 0u) return -1;
+    if (!strcmp(prop, "title")) { cstr_copy(out, cap, s_doc_title); return 0; }
+    if (!strcmp(prop, "href"))  { cstr_copy(out, cap, s_doc_href);  return 0; }
+    return -1;
+}
+
+__attribute__((visibility("default"))) int js_dom_take_written_impl(char *out, unsigned cap)
+{
+    unsigned n = (s_doc_write_len == 0xFFFFu) ? 0u : s_doc_write_len;
+    if (!out || cap == 0u) return -1;
+    if (n >= cap) n = cap - 1u;
+    for (unsigned i = 0; i < n; ++i) out[i] = s_doc_write[i];
+    out[n] = '\0';
+    s_doc_write[0] = '\0';
+    s_doc_write_len = 0u;
+    return (int)n;
+}
+
+/* Refresh document.forms / document.images after the host registered its
+ * elements. Also seeds window.location.href from s_doc_href. */
+__attribute__((visibility("default"))) void js_dom_finalize_impl(void)
+{
+    ensure_env();
+    {
+        /* document object: global env first, then the stdlib parent */
+        jsval_t doc = js_val_undef();
+        for (unsigned i = 0; i < s_env->count; ++i) {
+            if (s_env->nlen[i] == 8u && memcmp(s_env->names[i], "document", 8u) == 0) {
+                doc = s_env->slots[i];
+                break;
+            }
+        }
+        if (doc.type != JSV_OBJ) {
+            for (unsigned i = 0; i < s_stdlib_env.count; ++i) {
+                if (s_stdlib_env.nlen[i] == 8u && memcmp(s_stdlib_env.names[i], "document", 8u) == 0) {
+                    doc = s_stdlib_env.slots[i];
+                    break;
+                }
+            }
+        }
+        if (doc.type == JSV_OBJ) {
+            js_obj_set(doc, "forms",  forms_snapshot());
+            js_obj_set(doc, "images", images_snapshot());
+        }
+    }
+    {
+        /* window.location.href = s_doc_href */
+        jsval_t win = js_val_undef();
+        for (unsigned i = 0; i < s_env->count; ++i) {
+            if (s_env->nlen[i] == 6u && memcmp(s_env->names[i], "window", 6u) == 0) {
+                win = s_env->slots[i];
+                break;
+            }
+        }
+        if (win.type != JSV_OBJ) {
+            for (unsigned i = 0; i < s_stdlib_env.count; ++i) {
+                if (s_stdlib_env.nlen[i] == 6u && memcmp(s_stdlib_env.names[i], "window", 6u) == 0) {
+                    win = s_stdlib_env.slots[i];
+                    break;
+                }
+            }
+        }
+        if (win.type == JSV_OBJ) {
+            jsval_t loc = js_obj_get(win, "location");
+            if (loc.type == JSV_OBJ) {
+                js_obj_set(loc, "href", js_val_str(s_doc_href,
+                            (unsigned)js_strlen(s_doc_href)));
+                js_obj_set(loc, "hostname", js_val_str(s_doc_href,
+                            (unsigned)js_strlen(s_doc_href)));
+                js_obj_set(loc, "search", js_val_str("", 0u));
+                js_obj_set(loc, "hash", js_val_str("", 0u));
+                js_obj_set(loc, "pathname", js_val_str("/", 1u));
+            }
+        }
+    }
+}
+
+
+__attribute__((visibility("default"))) void js_set_http_impl(void *fn)
+{
+    s_http_get = fn ? fn : (void *)0x1;
+}
+
+/* РќРѕРІС‹Р№ РіР»РѕР±Р°Р»СЊРЅС‹Р№ СЃРєРѕСѓРї: РЅРѕРІР°СЏ СЃС‚СЂР°РЅРёС†Р° РЅРµ РґРѕР»Р¶РЅР° РІРёРґРµС‚СЊ РїРµСЂРµРјРµРЅРЅС‹Рµ РїСЂРѕС€Р»РѕР№.
+ * РЎС‚Р°РЅРґР°СЂС‚РЅР°СЏ Р±РёР±Р»РёРѕС‚РµРєР° РѕСЃС‚Р°С‘С‚СЃСЏ СЂРѕРґРёС‚РµР»РµРј. */
+__attribute__((visibility("default"))) void js_env_reset_impl(void)
+{
+    ensure_env();
+    s_pool_used = 0u;                 /* РЅРѕРІР°СЏ СЃС‚СЂР°РЅРёС†Р° вЂ” РЅРѕРІС‹Р№ РїСѓР» AST */
+    s_env = js_env_new(&s_rt);
+    s_env->parent = &s_stdlib_env;
+}
+
+/* Р–РёРІРѕР№ DOM в†’ РјРёСЂ: С…РѕСЃС‚ Р±РµСЂС‘С‚ РёР·РјРµРЅС‘РЅРЅРѕРµ РґРµСЂРµРІРѕ body Рё РїРµСЂРµСЂРёСЃРѕРІС‹РІР°РµС‚ СЃС‚СЂР°РЅРёС†Сѓ.
+ * 0 вЂ” JS РЅРёС‡РµРіРѕ РЅРµ РґРѕР±Р°РІРёР» (С…РѕСЃС‚ РѕСЃС‚Р°РІР»СЏРµС‚ РёСЃС…РѕРґРЅС‹Р№ HTML). */
+__attribute__((visibility("default"))) int js_dom_body_html_impl(char *out, unsigned cap)
+{
+    int body = -1, i;
+
+    if (!out || cap < 8u) return 0;
+    out[0] = '\0';
+    for (i = 0; i < JS_DOM_ELS; ++i) {
+        if (s_els[i].used && s_els[i].tag[0] == 'b' && s_els[i].tag[1] == 'o' &&
+            s_els[i].tag[2] == 'd' && s_els[i].tag[3] == 'y' &&
+            s_els[i].tag[4] == '\0') {
+            body = i;
+            break;
+        }
+    }
+    if (body < 0 || s_els[body].nkids == 0u) return 0;
+    {
+        unsigned o = 0;
+
+        for (unsigned k = 0; k < s_els[body].nkids; ++k)
+            dom_serialize(s_els[body].kids[k], out, cap, &o, 0, 1);
+        out[o] = '\0';
+        return (int)o;
+    }
+}

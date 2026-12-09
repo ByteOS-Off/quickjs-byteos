@@ -1,0 +1,111 @@
+/* apps/js/parser.h - recursive-descent parser for the ByteOS JS engine.
+ *
+ * Builds a flat AST arena (the --ast-that-is-list of nodes) from tokens.
+ * Operator precedence follows ECMA-262; newlines-as-semicolons (ASI) is not
+ * implemented yet - statements are terminated by ';' or '}' explicitly.
+ *
+ * Written from the grammar description, not copied from another engine.
+ */
+#ifndef JS_PARSER_H
+#define JS_PARSER_H
+
+#include "lexer.h"
+#include "js_types.h"
+
+/* --- Node kinds --------------------------------------------------------- */
+enum {
+    JSN_ROOT,        /* program: n_children = statement list            */
+    JSN_VAR,         /* var <name> [= <init>] [, ...]                   */
+    JSN_ASSIGN,      /* lhs = rhs                                        */
+    JSN_BIN,         /* binary: n_lhs, n_rhs, op = punctuator id         */
+    JSN_LITERAL,     /* n_value = bool/number/string; n_lit_kind         */
+    JSN_IDENT,       /* n_name -> token                                  */
+    JSN_CALL,        /* n_callee, n_children = args                      */
+    JSN_MEMBER,      /* obj.prop or obj[expr]: n_is_index                 */
+    JSN_UNARY,       /* op, n_rhs                                        */
+    JSN_IF,          /* n_cond, n_then, n_else_or_null (also ternary)    */
+    JSN_FUNCTION,    /* n_name(null), children = params, n_body          */
+    JSN_RETURN,      /* n_rhs or null                                    */
+    JSN_FOR,         /* n_init/null, n_cond/null, n_step/null, n_body    */
+    JSN_WHILE,       /* n_cond, n_body                                   */
+    JSN_BLOCK,       /* children = statements                            */
+    JSN_EXPR_STMT,   /* expression statement: n_rhs                      */
+    /* 2026 additions: full-statement coverage for real-world scripts      */
+    JSN_TRY,         /* children: try-block, [catch-param, catch-block],
+                      * [finally-block] (nullable)                       */
+    JSN_THROW,       /* n_rhs = thrown expression                        */
+    JSN_SWITCH,      /* children[0] = discriminant; children = case       */
+                     /* groups (JSN_BLOCK with a=case-expr, null=default)*/
+    JSN_DOWHILE,     /* children[0] = body, n_a = cond                   */
+    JSN_FORIN,       /* n_a = var/target, n_b = object expr,             */
+                     /* children[0] = body                               */
+    JSN_BREAK,       /* break [label] (labels not supported)             */
+    JSN_CONTINUE,    /* continue [label]                                 */
+    JSN_EMPTY,       /* lone ';'                                          */
+    JSN_COUNT
+};
+
+/* Lit kind 99: object literal (children = key/value pairs). */
+#define JSL_OBJ 99
+/* Lit kind 98: array literal (children = element expressions). */
+#define JSL_ARR 98
+/* Lit kind 97: regex literal /pattern/flags (str = body slice). */
+#define JSL_REGEX 97
+
+/* Lit kinds for JSN_LITERAL. */
+enum { JSL_NUM=0, JSL_STR=1, JSL_BOOL=2, JSL_NULL=3, JSL_UNDEF=4 };
+
+/* Synthetic op codes for keyword binary operators (they must not collide
+ * with punctuator/keyword ids used in JSN_BIN/JSN_UNARY op fields). */
+#define JS_OP_IN         90
+#define JS_OP_INSTANCEOF 91
+#define JS_OP_SPREAD     93   /* ...expr РІ РІС‹Р·РѕРІРµ/Р»РёС‚РµСЂР°Р»Рµ */
+#define JS_OP_OF         94   /* for (... of ...) */
+#define JS_OP_COMMA      95   /* РїРѕСЃР»РµРґРѕРІР°С‚РµР»СЊРЅРѕСЃС‚СЊ (a, b) */
+
+typedef struct jsnode jsnode_t;
+struct jsnode {
+    int kind;
+    int op;                 /* punctuator id for JSN_BIN/JSN_UNARY */
+    double num;             /* JSN_LITERAL numeric */
+    const char *str;        /* JSN_LITERAL string (undecoded slice) */
+    unsigned str_len;
+    int lit_kind;
+    const char *name;       /* JSN_IDENT / JSN_VAR / JSN_FUNCTION name slice */
+    unsigned name_len;
+    int is_index;           /* JSN_MEMBER */
+    jsnode_t *a;            /* n_lhs / callee / cond / init / body union */
+    jsnode_t *b;            /* n_rhs / then / else / cond etc */
+    jsnode_t *c;            /* else / step */
+    jsnode_t **children;    /* array of child nodes */
+    unsigned child_count;
+    unsigned child_cap;
+};
+
+typedef struct jsparser {
+    jslex_t lx;
+    jstok_t tok;            /* lookahead token */
+    int have_tok;
+    unsigned prev_line;     /* line of the last consumed token (ASI) */
+    /* a dummy allocator: fixed region handed in by the caller */
+    char   *pool;
+    unsigned pool_size;
+    unsigned pool_used;
+    const char *err;
+    int depth;              /* recursion guard: nested ()/blocks */
+} jsparser_t;
+
+/* The engine runs on a small dedicated stack (see dispatch.c), so parser
+ * recursion is hard-capped. Real-world minified scripts nest far below
+ * this; pathological nesting fails gracefully with a parse error instead
+ * of overflowing the stack and killing the browser (page fault #PF). */
+#define JS_PARSE_MAX_DEPTH 96
+
+void jsparser_init(jsparser_t *ps, const char *src, unsigned len,
+                   char *pool, unsigned pool_size);
+
+/* Parse the whole program. Returns the root node, or NULL on error.
+ * Every node pointer lives in ps->pool (freed when the pool is freed). */
+jsnode_t *jsparser_parse_program(jsparser_t *ps);
+
+#endif /* JS_PARSER_H */

@@ -1,0 +1,134 @@
+/* apps/js/lexer.h - JS (ECMAScript 5 subset) lexer for ByteOS js.plib.
+ *
+ * Design notes:
+ *   - Freestanding, no libc, no malloc. The caller owns all storage.
+ *   - A token references a slice of the source (text/len); the source buffer
+ *     must outlive the lexing pass. Escapes in string literals are not
+ *     decoded here - a separate string-build step decodes them, because
+ *     raw slices keep the lexer trivial and side-effect free.
+ *   - The grammar subset targets the constructs Google/most sites actually
+ *     use syntactically: identifiers, numbers, strings, all ES5 operators,
+ *     keywords, // and block comments. Written from the ECMA-262
+ *     grammar description, not copied from another engine.
+ */
+#ifndef JS_LEXER_H
+#define JS_LEXER_H
+
+/* Allow the exact Linux/BSD/Win32 set used elsewhere in the tree. */
+#include "js_types.h"
+
+#define JS_TOK_EOF      0
+#define JS_TOK_IDENT    1   /* identifier   (text = raw slice)              */
+#define JS_TOK_NUMBER   2   /* numeric      (text = raw slice, num = value) */
+#define JS_TOK_STRING   3   /* string literal (text = slice WITHOUT quotes) */
+#define JS_TOK_KEYWORD  4   /* keyword       (code holds keyword id)        */
+#define JS_TOK_PUNCT    5   /* punctuator   (code holds punctuator id)      */
+#define JS_TOK_TEMPLATE 6   /* `text ${expr}`: text = СЃРѕРґРµСЂР¶РёРјРѕРµ Р±РµР· РєР°РІС‹С‡РµРє */
+
+/* --- Keyword ids (subset of ES5 reserved words + contextual) ------------ */
+enum {
+    JS_KW_BREAK, JS_KW_CASE, JS_KW_CATCH, JS_KW_CONTINUE, JS_KW_DEFAULT,
+    JS_KW_DELETE, JS_KW_DO, JS_KW_ELSE, JS_KW_FALSE, JS_KW_FINALLY,
+    JS_KW_FOR, JS_KW_FUNCTION, JS_KW_IF, JS_KW_IN, JS_KW_INSTANCEOF,
+    JS_KW_NEW, JS_KW_NULL, JS_KW_RETURN, JS_KW_SWITCH, JS_KW_THIS,
+    JS_KW_THROW, JS_KW_TRUE, JS_KW_TRY, JS_KW_TYPEOF, JS_KW_VAR,
+    JS_KW_VOID, JS_KW_WHILE, JS_KW_WITH,
+    JS_KW_LET, JS_KW_CONST,     /* contextual in ES5, reserved in ES6 */
+    JS_KW_CLASS, JS_KW_EXTENDS, JS_KW_SUPER, JS_KW_STATIC,
+    JS_KW_COUNT
+};
+
+/* --- Punctuator ids (max-munch) ----------------------------------------- */
+enum {
+    JS_PUNC_LCURLY,    /* { */
+    JS_PUNC_RCURLY,    /* } */
+    JS_PUNC_LPAREN,    /* ( */
+    JS_PUNC_RPAREN,    /* ) */
+    JS_PUNC_LBRACK,    /* [ */
+    JS_PUNC_RBRACK,    /* ] */
+    JS_PUNC_SEMI,      /* ; */
+    JS_PUNC_COMMA,     /* , */
+    JS_PUNC_DOT,       /* . */
+    JS_PUNC_QUESTION,  /* ? */
+    JS_PUNC_COLON,     /* : */
+    JS_PUNC_ASSIGN,    /* = */
+    JS_PUNC_PLUS,      /* + */
+    JS_PUNC_MINUS,     /* - */
+    JS_PUNC_STAR,      /* * */
+    JS_PUNC_SLASH,     /* / */
+    JS_PUNC_MOD,       /* % */
+    JS_PUNC_LT,        /* < */
+    JS_PUNC_GT,        /* > */
+    JS_PUNC_NOT,       /* ! */
+    JS_PUNC_TILDE,     /* ~ */
+    JS_PUNC_AMP,       /* & */
+    JS_PUNC_PIPE,      /* | */
+    JS_PUNC_CARET,     /* ^ */
+    JS_PUNC_EQ,        /* == */
+    JS_PUNC_NE,        /* != */
+    JS_PUNC_LE,        /* <= */
+    JS_PUNC_GE,        /* >= */
+    JS_PUNC_ANDAND,    /* && */
+    JS_PUNC_OROR,      /* || */
+    JS_PUNC_INC,       /* ++ */
+    JS_PUNC_DEC,       /* -- */
+    JS_PUNC_PLUSEQ,    /* += */
+    JS_PUNC_MINUSEQ,   /* -= */
+    JS_PUNC_STAREQ,    /* *= */
+    JS_PUNC_SLASHEQ,   /* /= */
+    JS_PUNC_MODEQ,     /* %= */
+    JS_PUNC_STREQ,     /* === */
+    JS_PUNC_STRNE,     /* !== */
+    JS_PUNC_SHL,       /* << */
+    JS_PUNC_SHR,       /* >> */
+    JS_PUNC_USHR,      /* >>> */
+    JS_PUNC_AMP_EQ,    /* &= */
+    JS_PUNC_PIPE_EQ,   /* |= */
+    JS_PUNC_CARET_EQ,  /* ^= */
+    JS_PUNC_SHL_EQ,    /* <<= */
+    JS_PUNC_SHR_EQ,    /* >>= */
+    JS_PUNC_USHR_EQ,   /* >>>= */
+    JS_PUNC_ARROW,     /* => */
+    JS_PUNC_ELLIPSIS,  /* ... */
+    /* ES2020+ */
+    JS_PUNC_OPTCHAIN,  /* ?. */
+    JS_PUNC_NULLISH,   /* ?? */
+    JS_PUNC_NULLISH_EQ,/* ??= */
+    JS_PUNC_OR_EQ,     /* ||= */
+    JS_PUNC_AND_EQ,    /* &&= */
+    JS_PUNC_POW,       /* ** */
+    JS_PUNC_POW_EQ,    /* **= */
+    JS_PUNC_COUNT
+};
+
+/* JS_TOK_STRING with code == JS_STR_REGEX is a regex literal /pattern/
+ * (the parser decides where a '/' starts a regex via jslex.regex_ok). */
+#define JS_STR_REGEX 1
+
+typedef struct jstok {
+    int         type;
+    const char *text;    /* start in source */
+    unsigned    len;
+    unsigned    line;
+    unsigned    col;
+    int         code;    /* keyword / punctuator id / JS_STR_REGEX marker */
+    double      num;     /* JS_TOK_NUMBER */
+} jstok_t;
+
+typedef struct jslex {
+    const char *src;
+    unsigned    pos;
+    unsigned    len;
+    unsigned    line;
+    unsigned    col;
+    int         regex_ok;   /* 1 when the next '/' starts a regex literal */
+    const char *err;     /* NULL or message on failure */
+} jslex_t;
+
+void jslex_init(jslex_t *lx, const char *src, unsigned len);
+
+/* Advance to the next token. Returns 1 and fills *t on success, 0 at EOF.
+ * On an unterminated string/comment or invalid character sets lx->err. */
+int jslex_next(jslex_t *lx, jstok_t *t);
+
+#endif /* JS_LEXER_H */

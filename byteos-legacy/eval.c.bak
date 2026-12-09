@@ -1,0 +1,2187 @@
+/* apps/js/eval.c - tree-walking interpreter for the ByteOS JS engine.
+ *
+ * Evaluates the parser's AST directly. Values are tagged unions; string
+ * results are carved from a fixed arena; objects come from a static arena;
+ * call frames live in static pools, so deep recursion cannot smash the
+ * 16 KiB Ring 3 stack. Control flow is signalled out of js_eval via the
+ * ctrl-out flag (0=ok, 1=return, 2=break, 3=continue); exceptions propagate
+ * through rt->threw and rt->throw_val.
+ *
+ * Written for ByteOS from the ECMA-262 spec behaviour.
+ */
+#include "eval.h"
+#include "js_types.h"
+
+/* --- Control flow flags ------------------------------------------------- */
+#define CTRL_OK  0
+#define CTRL_RET 1
+#define CTRL_BRK 2
+#define CTRL_CTN 3
+
+/* +---------------------------------------------+ */
+/* |  Arenas (all in .data: .bss is not mapped)  | */
+/* +---------------------------------------------+ */
+
+/* String arena: every runtime string (concat results, copies, keys) is
+ * bump-allocated here. Reset by js_arena_reset() when the host loads a new
+ * page; survives between runs so globals keep their values. */
+#define JS_STR_ARENA_SIZE (192u * 1024u)
+static char s_str_arena[JS_STR_ARENA_SIZE] = { 0x01 };
+static unsigned s_str_used = 0xFFFFu;
+
+/* РљР»СЋС‡Рё "0".."39" РґР»СЏ РѕР±СЉРµРєС‚Р° arguments: СЃС‚Р°С‚РёС‡РµСЃРєРёРµ СЃС‚СЂРѕРєРё, С‡С‚РѕР±С‹ РЅРµ Р¶РµС‡СЊ
+ * Р°СЂРµРЅСѓ СЃС‚СЂРѕРє РЅР° РєР°Р¶РґС‹Р№ РІС‹Р·РѕРІ. */
+static const char s_idx_key[][3] = {
+    "0",  "1",  "2",  "3",  "4",  "5",  "6",  "7",  "8",  "9",
+    "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+    "30", "31", "32", "33", "34", "35", "36", "37", "38", "39"
+};
+
+/* Object arena: JS objects and arrays live here. РћР±СЉРµРєС‚С‹ РЅРµ РїРµСЂРµРёСЃРїРѕР»СЊР·СѓСЋС‚СЃСЏ
+ * РІРЅСѓС‚СЂРё РѕРґРЅРѕРіРѕ РїСЂРѕРіРѕРЅР° СЃРєСЂРёРїС‚Р°: РїСЂРµР¶РЅСЏСЏ Р°СЂРµРЅР° РЅР° 96 С€С‚СѓРє Р·Р°РІРѕСЂР°С‡РёРІР°Р»Р°СЃСЊ Рё
+ * Р·Р°С‚РёСЂР°Р»Р° РµС‰С‘ Р¶РёРІС‹Рµ РѕР±СЉРµРєС‚С‹ (React С‚РµСЂСЏР» props). */
+#define JS_OBJ_ARENA_COUNT 1024
+static jsobj_t s_obj_arena[JS_OBJ_ARENA_COUNT] = { { .keys = { (const char *)0x1 }, .keylens = { 1u } } };
+static unsigned s_obj_used = 0xFFFFu;
+
+/* Static call-frame pool with reference counting: every function call takes
+ * one environment slot; a closure that captures its frame increments the
+ * refcount, a returning frame decrements it. Freed slots go on a free list.
+ * js_arena_reset() (new page) rebuilds the free list. */
+#define JS_ENV_POOL 48
+static jsenv_t s_env_pool[JS_ENV_POOL] = { { .parent = (struct jsenv *)0x1, .names = { "\x01" }, .nlen = { 1u } } };
+static jsobj_t s_args_pool[JS_ENV_POOL] = { { .keys = { (const char *)0x1 }, .keylens = { 1u } } };
+static unsigned char s_env_refs[JS_ENV_POOL] = { 1 };
+static int s_env_next[JS_ENV_POOL] = { 1 };
+static int s_env_freelist = -1;
+static unsigned s_env_live = 0;
+
+static int env_pool_alloc(void)
+{
+    int idx;
+    if (s_env_freelist >= 0) {
+        idx = s_env_freelist;
+        s_env_freelist = s_env_next[idx];
+    } else {
+        if (s_env_live >= JS_ENV_POOL) return -1;
+        idx = (int)s_env_live++;
+    }
+    s_env_refs[idx] = 1;
+    s_env_next[idx] = -1;
+    s_env_pool[idx].count = 0;
+    return idx;
+}
+
+static int env_is_pool(const jsenv_t *e)
+{
+    return e >= &s_env_pool[0] && e < &s_env_pool[JS_ENV_POOL];
+}
+
+static int env_pool_index(const jsenv_t *e)
+{
+    return (int)(e - &s_env_pool[0]);
+}
+
+static void env_pool_retain(jsenv_t *e)
+{
+    if (env_is_pool(e)) ++s_env_refs[env_pool_index(e)];
+}
+
+static void env_pool_release(int idx)
+{
+    if (idx < 0 || idx >= (int)JS_ENV_POOL) return;
+    if (s_env_refs[idx] == 0) return;
+    if (--s_env_refs[idx] == 0) {
+        s_env_next[idx] = s_env_freelist;
+        s_env_freelist = idx;
+    }
+}
+
+void js_arena_reset(void)
+{
+    s_str_used = 0u;
+    s_obj_used = 0u;
+    for (unsigned i = 0; i < JS_OBJ_ARENA_COUNT; ++i) s_obj_arena[i].count = 0;
+    s_env_freelist = -1;
+    s_env_live = 0;
+    for (unsigned i = 0; i < JS_ENV_POOL; ++i) s_env_refs[i] = 0;
+}
+
+/* +---------------------------------------------+ */
+/* |  Value constructors and helpers             | */
+/* +---------------------------------------------+ */
+
+jsval_t js_val_undef(void)
+{
+    jsval_t v; v.type = JSV_UNDEF; v.num = 0; v.str = 0; v.str_len = 0;
+    v.obj = 0; v.native = 0; v.boolean = 0; v.fn.node = 0; v.fn.closure = 0;
+    return v;
+}
+
+static jsval_t v_undef(void) { return js_val_undef(); }
+
+jsval_t js_val_null(void)
+{
+    jsval_t v = js_val_undef(); v.type = JSV_NULL; return v;
+}
+
+static jsval_t v_null(void) { return js_val_null(); }
+
+jsval_t js_val_num(double d)
+{
+    jsval_t v = js_val_undef(); v.type = JSV_NUM; v.num = d; return v;
+}
+
+static jsval_t v_num(double d) { return js_val_num(d); }
+
+/* String value referencing a PRE-EXISTING stable buffer. */
+static jsval_t v_str(const char *s, unsigned len)
+{
+    jsval_t v = js_val_undef();
+    v.type = JSV_STR; v.str = s; v.str_len = len;
+    return v;
+}
+
+/* String value copied into the arena (for results that must outlive the
+ * current expression - concat, substrings, number->string conversions). */
+jsval_t js_val_str(const char *s, unsigned len)
+{
+    jsval_t v = js_val_undef();
+    if (s_str_used == 0xFFFFu) s_str_used = 0u;
+    if (len > JS_STR_ARENA_SIZE - 1u) len = JS_STR_ARENA_SIZE - 1u;
+    if (s_str_used + len + 1u > JS_STR_ARENA_SIZE) {
+        /* arena exhausted: return the empty string, engine keeps running */
+        v.type = JSV_STR; v.str = s_str_arena; v.str_len = 0;
+        s_str_arena[0] = '\0';
+        return v;
+    }
+    char *dst = s_str_arena + s_str_used;
+    for (unsigned i = 0; i < len; ++i) dst[i] = s[i];
+    dst[len] = '\0';
+    s_str_used += len + 1u;
+    v.type = JSV_STR; v.str = dst; v.str_len = len;
+    return v;
+}
+
+/* Copy a slice that points into the source/pool into the arena so it can be
+ * stored as an object key or a long-lived value. */
+static jsval_t v_str_dup(const char *s, unsigned len)
+{
+    return js_val_str(s, len);
+}
+
+/* Decode string-literal escapes (ECMA-262 7.8.4): the lexer keeps raw
+ * slices, so \n, \t, \r, \b, \f, \v, \0, \xHH, \uHHHH and the quote
+ * escapes are expanded here into the arena. */
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static jsval_t js_str_decode_escapes(const char *s, unsigned len)
+{
+    if (s_str_used == 0xFFFFu) s_str_used = 0u;
+    unsigned cap = len < JS_STR_ARENA_SIZE - 1u ? len : JS_STR_ARENA_SIZE - 1u;
+    if (s_str_used + cap + 1u > JS_STR_ARENA_SIZE) return v_str("", 0u);
+    char *dst = s_str_arena + s_str_used;
+    unsigned o = 0;
+    for (unsigned i = 0; i < len && o < cap; ++i) {
+        char c = s[i];
+        if (c != '\\' || i + 1u >= len) { dst[o++] = c; continue; }
+        ++i;
+        char e = s[i];
+        switch (e) {
+        case 'n': dst[o++] = '\n'; break;
+        case 't': dst[o++] = '\t'; break;
+        case 'r': dst[o++] = '\r'; break;
+        case 'b': dst[o++] = '\b'; break;
+        case 'f': dst[o++] = '\f'; break;
+        case 'v': dst[o++] = '\v'; break;
+        case '0': dst[o++] = '\0'; break;
+        case '\\': dst[o++] = '\\'; break;
+        case '"': dst[o++] = '"'; break;
+        case '\'': dst[o++] = '\''; break;
+        case '/': dst[o++] = '/'; break;
+        case 'x': {
+            if (i + 2u < len) {
+                int h = hex_digit(s[i + 1u]), l = hex_digit(s[i + 2u]);
+                if (h >= 0 && l >= 0) {
+                    dst[o++] = (char)((h << 4) | l);
+                    i += 2u;
+                    break;
+                }
+            }
+            dst[o++] = 'x';
+            break;
+        }
+        case 'u': {
+            if (i + 4u < len) {
+                int v4 = 0, ok = 1;
+                for (unsigned q = 1u; q <= 4u; ++q) {
+                    int d = hex_digit(s[i + q]);
+                    if (d < 0) { ok = 0; break; }
+                    v4 = v4 * 16 + d;
+                }
+                if (ok) {
+                    /* UTF-8 encode (BMP only) */
+                    if (v4 < 0x80) dst[o++] = (char)v4;
+                    else if (v4 < 0x800) {
+                        dst[o++] = (char)(0xC0 | (v4 >> 6));
+                        dst[o++] = (char)(0x80 | (v4 & 0x3F));
+                    } else {
+                        dst[o++] = (char)(0xE0 | (v4 >> 12));
+                        dst[o++] = (char)(0x80 | ((v4 >> 6) & 0x3F));
+                        dst[o++] = (char)(0x80 | (v4 & 0x3F));
+                    }
+                    i += 4u;
+                    break;
+                }
+            }
+            dst[o++] = 'u';
+            break;
+        }
+        case '\n': break;                 /* line continuation */
+        case '\r': 
+            if (i + 1u < len && s[i + 1u] == '\n') ++i;
+            break;
+        default: dst[o++] = e; break;      /* unknown escape: keep the char */
+        }
+    }
+    dst[o] = '\0';
+    s_str_used += o + 1u;
+    return v_str(dst, o);
+}
+
+jsval_t js_val_bool(int b)
+{
+    jsval_t v = js_val_undef(); v.type = JSV_BOOL; v.boolean = b ? 1 : 0;
+    return v;
+}
+
+static jsval_t v_bool(int b) { return js_val_bool(b); }
+
+static int v_truthy(jsval_t v)
+{
+    switch (v.type) {
+    case JSV_UNDEF: case JSV_NULL: return 0;
+    case JSV_BOOL: return !!v.boolean;
+    case JSV_NUM:  return v.num != 0.0 && v.num == v.num;  /* NaN falsy */
+    case JSV_STR:  return v.str_len != 0u;
+    default:       return 1;
+    }
+}
+
+/* --- double formatting (dtoa subset, freestanding) ----------------------- */
+
+void js_dtoa(double d, char *out, unsigned cap)
+{
+    unsigned k = 0;
+    if (d != d) {                       /* NaN */
+        const char *s = "NaN";
+        while (*s && k + 1u < cap) out[k++] = *s++;
+        out[k] = 0; return;
+    }
+    if (d >= 1.0 / 0.0) {
+        const char *s = "Infinity";
+        while (*s && k + 1u < cap) { out[k++] = *s++; }
+        out[k] = 0; return;
+    }
+    if (d <= -1.0 / 0.0) {
+        const char *s = "-Infinity";
+        while (*s && k + 1u < cap) { out[k++] = *s++; }
+        out[k] = 0; return;
+    }
+    if (d == 0.0) { out[0] = '0'; out[1] = '\0'; return; }
+
+    if (d < 0.0) { out[k++] = '-'; d = -d; }
+
+    /* Exponential range: >= 1e15 or < 1e-6 -> d.dddde±xx */
+    if (d >= 1e15 || d < 1e-6) {
+        double m = d;
+        int e = 0;
+        char mb[24];
+        unsigned mn = 0, mi;
+        while (m >= 10.0) { m /= 10.0; ++e; }
+        while (m < 1.0)  { m *= 10.0; --e; }
+        /* digits of mantissa */
+        for (mi = 0; mi < 8; ++mi) {
+            int digit = (int)m;
+            mb[mn++] = (char)('0' + digit);
+            m = (m - (double)digit) * 10.0;
+        }
+        /* trim trailing zeros */
+        while (mn > 1u && mb[mn - 1u] == '0') --mn;
+        if (k + 1u < cap) out[k++] = mb[0];
+        if (mn > 1u) {
+            if (k + 1u < cap) out[k++] = '.';
+            for (mi = 1; mi < mn && k + 1u < cap; ++mi) out[k++] = mb[mi];
+        }
+        if (k + 1u < cap) out[k++] = 'e';
+        if (e >= 0) { if (k + 1u < cap) out[k++] = '+'; }
+        else        { if (k + 1u < cap) out[k++] = '-'; e = -e; }
+        char eb[8]; unsigned en = 0;
+        if (e == 0) eb[en++] = '0';
+        while (e && en < 7u) { eb[en++] = (char)('0' + e % 10); e /= 10; }
+        while (en && k + 1u < cap) out[k++] = eb[--en];
+        out[k] = '\0';
+        return;
+    }
+
+    /* Fixed range: split integer and fraction. */
+    double ip = (double)(long long)d;
+    double fp = d - ip;
+    {
+        unsigned char t[20];
+        unsigned n = 0;
+        long long x = (long long)ip;
+        if (x == 0) { if (k + 1u < cap) out[k++] = '0'; }
+        while (x && n < 19u) { t[n++] = (unsigned char)('0' + (int)(x % 10)); x /= 10; }
+        while (n && k + 1u < cap) out[k++] = (char)t[--n];
+    }
+    if (fp > 0.0) {
+        char fb[12];
+        unsigned fn = 0;
+        while (fp > 0.0 && fn < 10u) {
+            fp *= 10.0;
+            int digit = (int)fp;
+            if (digit > 9) digit = 9;
+            fb[fn++] = (char)('0' + digit);
+            fp -= (double)digit;
+        }
+        while (fn > 0u && fb[fn - 1u] == '0') --fn;
+        if (fn) {
+            if (k + 1u < cap) out[k++] = '.';
+            for (unsigned i = 0; i < fn && k + 1u < cap; ++i) out[k++] = fb[i];
+        }
+    }
+    out[k] = '\0';
+}
+
+static void fmt_double(double d, char *out, unsigned cap)
+{
+    js_dtoa(d, out, cap);
+}
+
+/* --- conversions ---------------------------------------------------------- */
+
+static double to_number(jsval_t v)
+{
+    switch (v.type) {
+    case JSV_NUM: return v.num;
+    case JSV_BOOL: return v.boolean ? 1.0 : 0.0;
+    case JSV_NULL: return 0.0;
+    case JSV_STR: {
+        /* parse leading number like parseFloat */
+        const char *s = v.str;
+        unsigned i = 0, n = v.str_len;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
+                         s[i] == '\r')) ++i;
+        if (i >= n) return 0.0;
+        int neg = 0;
+        if (s[i] == '-') { neg = 1; ++i; }
+        else if (s[i] == '+') ++i;
+        if (i + 1 < n && s[i] == '0' &&
+            (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+            double val = 0.0;
+            i += 2;
+            while (i < n) {
+                int d;
+                char c = s[i];
+                if (c >= '0' && c <= '9') d = c - '0';
+                else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+                else break;
+                val = val * 16.0 + d;
+                ++i;
+            }
+            return neg ? -val : val;
+        }
+        double val = 0.0;
+        int any = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') {
+            val = val * 10.0 + (s[i] - '0');
+            ++i; any = 1;
+        }
+        if (i < n && s[i] == '.') {
+            double scale = 0.1;
+            ++i;
+            while (i < n && s[i] >= '0' && s[i] <= '9') {
+                val += (s[i] - '0') * scale;
+                scale *= 0.1;
+                ++i; any = 1;
+            }
+        }
+        if (!any) return 0.0;
+        return neg ? -val : val;
+    }
+    default: return 0.0;
+    }
+}
+
+int js_str_to_num(jsval_t v, double *out)
+{
+    if (v.type != JSV_STR) return 0;
+    double d = to_number(v);
+    const char *s = v.str;
+    unsigned i = 0, n = v.str_len;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+    char buf[40];
+    js_dtoa(d, buf, sizeof buf);
+    unsigned bl = 0;
+    while (buf[bl]) ++bl;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+    if (n - i != bl) return 0;
+    for (unsigned k = 0; k < bl; ++k)
+        if (s[i + k] != buf[k]) return 0;
+    *out = d;
+    return 1;
+}
+
+unsigned js_str_len_of(jsval_t v) { return v.str_len; }
+const char *js_str_ptr_of(jsval_t v) { return v.str; }
+
+/* --- Environment --------------------------------------------------------- */
+
+/* env_set with a stable (arena) name pointer - forward declared because
+ * js_env_set_str / js_env_set_num / js_env_set_obj use it below. */
+static void env_set(jsenv_t *e, const char *name, unsigned len, jsval_t v);
+static void env_set2(jsenv_t *e, const char *name, unsigned len, jsval_t v) {
+    env_set(e, name, len, v);
+}
+
+/* Host element bridge (implemented in dispatch.c). */
+jsval_t js_builtin_method(jsval_t recv, const char *key, unsigned klen);
+jsval_t js_dom_el_get(int slot, const char *key, unsigned klen);
+void    js_dom_el_set(int slot, const char *key, unsigned klen, jsval_t v);
+
+/* Single static global scope. .bss is not mapped when js.plib is loaded, so
+ * the object must carry a non-zero initializer to land in .data; js_env_new
+ * re-zeroes the mutable fields anyway. */
+static jsenv_t env_global = { 0, {"\x01"}, {1u}, { {0} }, 0 };
+
+/* РћР±СЉРµРєС‚-С€РёРЅР° (window): Р·Р°РїРёСЃСЊ РЅР° РЅС‘Рј Р·Р°РІРѕРґРёС‚ Рё РіР»РѕР±Р°Р»СЊРЅСѓСЋ Р±РёРЅРґРёРЅРіСѓ.
+ * .bss РЅРµ РјР°РїРїРёС‚СЃСЏ, РїРѕСЌС‚РѕРјСѓ "РЅРµС‚ С€РёРЅС‹" вЂ” СЃРµРЅС‚РёРЅРµР» (jsobj_t *)0x1. */
+static jsobj_t *s_global_obj = (jsobj_t *)0x1;
+
+/* Р”РёР°РїР°Р·РѕРЅ РїСѓР»Р° РґРµСЂРµРІР° СЂР°Р·Р±РѕСЂР°. РЈР·РµР» РІРЅРµ РґРёР°РїР°Р·РѕРЅР° вЂ” СЌС‚Рѕ В«СѓР¶Рµ РЅРµ ASTВ»:
+ * СЃР±РёС‚С‹Р№ СѓРєР°Р·Р°С‚РµР»СЊ. Р”РµСЂРµС„ РµРіРѕ СѓР±РёРІР°Р» Р±СЂР°СѓР·РµСЂ (#PF, cr2=5 вЂ”
+ * С‚Р°Рі jsval_t JSV_OBJ, РїСЂРѕС‡РёС‚Р°РЅРЅС‹Р№ РєР°Рє jsnode_t*). .bss РЅРµ РјР°РїРёС‚СЃСЏ,
+ * РїРѕСЌС‚РѕРјСѓ СЃРµРЅС‚РёРЅРµР»С‹ РЅРµРЅСѓР»РµРІС‹Рµ. */
+static const char *s_ast_base = (const char *)0x1;
+static unsigned s_ast_size = 0xFFFFFFFFu;
+
+void js_ast_set_range(const void *base, unsigned size)
+{
+    s_ast_base = (const char *)base;
+    s_ast_size = size;
+}
+
+/* hex-С‡РёСЃР»Рѕ РІ СЃС‚СЂРѕРєСѓ: С‚РѕР»СЊРєРѕ РґР»СЏ РґРёР°РіРЅРѕСЃС‚РёРєРё. */
+static unsigned hex_str(char *out, unsigned long v)
+{
+    static const char d[] = "0123456789abcdef";
+    char tmp[2u * sizeof(unsigned long)];
+    unsigned i = 0, n = 0;
+
+    do { tmp[i++] = d[v & 0xfu]; v >>= 4; } while (v);
+    out[n++] = '0';
+    out[n++] = 'x';
+    while (i) out[n++] = tmp[--i];
+    return n;
+}
+
+static int ast_node_ok(const jsnode_t *n)
+{
+    const char *p = (const char *)n;
+    return p >= s_ast_base && p + sizeof(jsnode_t) <= s_ast_base + s_ast_size;
+}
+
+void js_set_global_object(jsval_t v)
+{
+    s_global_obj = (v.type == JSV_OBJ && v.obj) ? v.obj : (jsobj_t *)0x1;
+}
+
+jsenv_t *js_env_new(jsrt_t *rt)
+{
+    (void)rt;
+    jsenv_t *e = &env_global;
+    e->parent = 0;
+    js_env_reset(e);
+    return e;
+}
+
+void js_env_reset(jsenv_t *env)
+{
+    env->count = 0;
+}
+
+/* Stable-name setter: copies name and value into the arena so bindings
+ * survive across script runs. */
+void js_env_set_str(jsenv_t *env, const char *name, const char *value)
+{
+    unsigned nlen = 0, vlen = 0;
+    if (!env || !name) return;
+    while (name[nlen]) ++nlen;
+    if (!value) value = "";
+    while (value[vlen]) ++vlen;
+    jsval_t name_v = v_str_dup(name, nlen);
+    jsval_t val_v = v_str_dup(value, vlen);
+    env_set2(env, name_v.str, nlen, val_v);
+}
+
+void js_env_set_num(jsenv_t *env, const char *name, double value)
+{
+    unsigned nlen = 0;
+    jsval_t name_v;
+    if (!env || !name) return;
+    while (name[nlen]) ++nlen;
+    name_v = v_str_dup(name, nlen);
+    env_set2(env, name_v.str, nlen, v_num(value));
+}
+
+/* --- object / native bridge helpers (used by dispatch.c) ----------------- */
+
+/* --- Function.prototype.call / apply ------------------------------------- */
+
+static jsval_t native_fn_call(jsrt_t *rt, jsenv_t *callee, jsval_t *thisv,
+                              jsobj_t *args, unsigned argc)
+{
+    jsval_t fn = thisv ? *thisv : v_undef();
+    jsval_t tv = v_undef();
+    (void)callee;
+
+    if (argc > 0u) {
+        tv = args->vals[0];
+        return js_call_fn(rt, fn, tv, &args->vals[1], argc - 1u);
+    }
+    return js_call_fn(rt, fn, tv, 0, 0u);
+}
+
+static jsval_t native_fn_apply(jsrt_t *rt, jsenv_t *callee, jsval_t *thisv,
+                               jsobj_t *args, unsigned argc)
+{
+    jsval_t fn = thisv ? *thisv : v_undef();
+    jsval_t tv = v_undef();
+    (void)callee;
+
+    if (argc > 0u) tv = args->vals[0];
+    if (argc > 1u && args->vals[1].type == JSV_OBJ && args->vals[1].obj) {
+        jsobj_t *arr = args->vals[1].obj;
+
+        return js_call_fn(rt, fn, tv, arr->vals, arr->count);
+    }
+    return js_call_fn(rt, fn, tv, 0, 0u);
+}
+
+static jsval_t native_fn_bind(jsrt_t *rt, jsenv_t *callee, jsval_t *thisv,
+                              jsobj_t *args, unsigned argc)
+{
+    (void)rt; (void)callee; (void)args; (void)argc;
+    /* bind Р±РµР· С‡Р°СЃС‚РёС‡РЅРѕРіРѕ РїСЂРёРјРµРЅРµРЅРёСЏ: РІРѕР·РІСЂР°С‰Р°РµРј С‚Сѓ Р¶Рµ С„СѓРЅРєС†РёСЋ */
+    return thisv ? *thisv : v_undef();
+}
+
+static jsval_t get_member(jsval_t obj, const char *key, unsigned klen);
+static void set_member(jsval_t obj, const char *key, unsigned klen, jsval_t v);
+
+jsval_t js_obj_new(void)
+{
+    /* Objects live in a small fixed arena inside eval.c. .bss is not mapped
+     * when js.plib is loaded, so both the arena and the cursor carry non-zero
+     * initializers to land in .data; the sentinel causes a reset on first use
+     * (crude per-script recycling of the fixed object table). */
+    jsval_t v;
+
+    if (s_obj_used == 0xFFFFu) s_obj_used = 0u;
+    if (s_obj_used >= JS_OBJ_ARENA_COUNT) s_obj_used = 0u;
+    v = js_val_undef();
+    v.type = JSV_OBJ;
+    v.obj = &s_obj_arena[s_obj_used++];
+    v.obj->count = 0;
+    return v;
+}
+
+void js_obj_mark_array(jsval_t v)
+{
+    if (v.type == JSV_OBJ && v.obj) v.obj->is_arr = 1u;
+}
+
+unsigned js_obj_used_count(void)
+{
+    return (s_obj_used == 0xFFFFu) ? 0u : s_obj_used;
+}
+
+int js_obj_is_array(jsval_t v)
+{
+    return v.type == JSV_OBJ && v.obj && v.obj->is_arr != 0u;
+}
+
+jsval_t js_func_native(jsnative_t fn)
+{
+    jsval_t v = js_val_undef();
+    v.type = JSV_NATIVE;
+    v.native = fn;
+    return v;
+}
+
+void js_obj_set(jsval_t obj, const char *key, jsval_t val)
+{
+    unsigned klen = 0;
+    if (!key) return;
+    while (key[klen]) ++klen;
+    set_member(obj, key, klen, val);
+}
+
+jsval_t js_obj_get(jsval_t obj, const char *key)
+{
+    unsigned klen = 0;
+    if (!key) return v_undef();
+    while (key[klen]) ++klen;
+    return get_member(obj, key, klen);
+}
+
+void js_env_set_obj(jsenv_t *env, const char *name, jsval_t v)
+{
+    unsigned nlen = 0;
+    jsval_t name_v;
+    if (!env || !name) return;
+    while (name[nlen]) ++nlen;
+    name_v = v_str_dup(name, nlen);
+    env_set2(env, name_v.str, nlen, v);
+}
+
+static void env_set(jsenv_t *e, const char *name, unsigned len, jsval_t v)
+{
+    unsigned i;
+    for (i = 0; i < e->count; ++i) {
+        if (e->nlen[i] == len && memcmp(e->names[i], name, len) == 0) {
+            e->slots[i] = v;
+            return;
+        }
+    }
+    if (e->count < JS_ENV_SLOTS) {
+        e->names[e->count] = name;
+        e->nlen[e->count] = len;
+        e->slots[e->count] = v;
+        ++e->count;
+    }
+}
+
+static int env_find(jsenv_t *e, const char *name, unsigned len, jsval_t *out)
+{
+    for (; e; e = e->parent) {
+        unsigned i;
+        for (i = 0; i < e->count; ++i) {
+            if (e->nlen[i] == len && memcmp(e->names[i], name, len) == 0) {
+                *out = e->slots[i];
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Update an existing binding wherever it lives in the scope chain.
+ * Returns 0 when the name is not bound anywhere (caller creates it). */
+static int env_mutate(jsenv_t *e, const char *name, unsigned len, jsval_t v)
+{
+    for (; e; e = e->parent) {
+        unsigned i;
+        for (i = 0; i < e->count; ++i) {
+            if (e->nlen[i] == len && memcmp(e->names[i], name, len) == 0) {
+                e->slots[i] = v;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* --- Member access --------------------------------------------------------- */
+
+/* Receiver of a method call: get_member("indexOf") on a string stores the
+ * string here and returns the native; call_function passes it as `this`.
+ * Single-threaded and member-call chains complete immediately, so one slot
+ * is enough (a stack of 2 covers `.indexOf(x).toString()`-style chains). */
+#define JS_RECV_STACK 4
+static jsval_t s_recv[JS_RECV_STACK] = { {0} };
+static int s_recv_top = 0xFF;
+
+static void recv_push(jsval_t v)
+{
+    if (s_recv_top == 0xFF || s_recv_top >= JS_RECV_STACK - 1) s_recv_top = 0;
+    else ++s_recv_top;
+    s_recv[s_recv_top] = v;
+}
+
+static jsval_t recv_pop(void)
+{
+    jsval_t v = v_undef();
+    if (s_recv_top != 0xFF) { v = s_recv[s_recv_top]; if (s_recv_top == 0) s_recv_top = 0xFF; else --s_recv_top; }
+    return v;
+}
+
+static jsval_t get_member(jsval_t obj, const char *key, unsigned klen)
+{
+    if (obj.type == JSV_OBJ && obj.obj) {
+        unsigned i;
+        for (i = 0; i < obj.obj->count; ++i) {
+            if (obj.obj->keylens[i] == klen &&
+                memcmp(obj.obj->keys[i], key, klen) == 0) {
+                jsval_t m = obj.obj->vals[i];
+                /* map/set `.size` — as a plain number property */
+                if (m.type == JSV_NATIVE && obj.obj->is_map != 0u &&
+                    klen == 4u && memcmp(key, "size", 4u) == 0) {
+                    unsigned cnt = 0;
+                    jsobj_t *o = obj.obj;
+                    for (unsigned j = 0; j < o->count; ++j)
+                        if (o->vals[j].type != JSV_NATIVE)
+                            ++cnt;
+                    return js_val_num((double)cnt);
+                }
+                /* method extraction: a function read off an object binds the
+                 * object as `this` for the immediately following call */
+                if (m.type == JSV_FN || m.type == JSV_NATIVE)
+                    recv_push(obj);
+                return m;
+            }
+        }
+        /* array/object builtins fall through to the method table */
+        if (klen == 6 && memcmp(key, "length", 6) == 0) {
+            /* length = count of numeric keys 0..n-1 (highest+1) */
+            long hi = -1;
+            for (i = 0; i < obj.obj->count; ++i) {
+                const char *k = obj.obj->keys[i];
+                unsigned kl = obj.obj->keylens[i];
+                long idx = 0;
+                int numeric = kl > 0;
+                for (unsigned j = 0; j < kl; ++j) {
+                    if (k[j] < '0' || k[j] > '9') { numeric = 0; break; }
+                    idx = idx * 10 + (k[j] - '0');
+                }
+                if (numeric && idx > hi) hi = idx;
+            }
+            return v_num((double)(hi + 1));
+        }
+        if (obj.obj->count < JS_OBJ_KEYS) {
+            /* attach array/object prototype methods on demand */
+            jsval_t m = js_builtin_method(obj, key, klen);
+            if (m.type == JSV_NATIVE) {
+                recv_push(obj);
+                return m;
+            }
+        }
+        return v_undef();
+    }
+    if (obj.type == JSV_STR) {
+        if (klen == 6 && memcmp(key, "length", 6) == 0)
+            return v_num((double)obj.str_len);
+        {
+            jsval_t m = js_builtin_method(obj, key, klen);
+            if (m.type == JSV_NATIVE) {
+                recv_push(obj);
+                return m;
+            }
+        }
+        return v_undef();
+    }
+    if (obj.type == JSV_FN || obj.type == JSV_NATIVE) {
+        if (klen == 4u && memcmp(key, "call", 4u) == 0) {
+            recv_push(obj);
+            return js_func_native(native_fn_call);
+        }
+        if (klen == 5u && memcmp(key, "apply", 5u) == 0) {
+            recv_push(obj);
+            return js_func_native(native_fn_apply);
+        }
+        if (klen == 4u && memcmp(key, "bind", 4u) == 0) {
+            recv_push(obj);
+            return js_func_native(native_fn_bind);
+        }
+        return v_undef();
+    }
+    if (obj.type == JSV_EL) {
+        /* element property reads/writes are resolved by dispatch.c */
+        jsval_t m = js_dom_el_get((int)obj.num, key, klen);
+
+        /* РјРµС‚РѕРґ СЌР»РµРјРµРЅС‚Р° РЅСѓР¶РЅРѕ РІС‹Р·РІР°С‚СЊ СЃ СЌС‚РёРј СЌР»РµРјРµРЅС‚РѕРј РєР°Рє this */
+        if (m.type == JSV_NATIVE) recv_push(obj);
+        return m;
+    }
+    return v_undef();
+}
+
+/* Р§С‚РµРЅРёРµ СЃРІРѕР№СЃС‚РІР° СЃ СЂР°Р·РІРѕСЂР°С‡РёРІР°РЅРёРµРј РіРµС‚С‚РµСЂР°. Р“РµС‚С‚РµСЂ РІ Р»РёС‚РµСЂР°Р»Рµ
+ * РѕС‚РјРµС‡РµРЅ op == 3 РїР°СЂСЃРµСЂРѕРј (get name(){...}). */
+static jsval_t member_read(jsrt_t *rt, jsval_t obj, const char *key, unsigned klen)
+{
+    jsval_t v = get_member(obj, key, klen);
+
+    if (v.type == JSV_FN && v.fn.node && v.fn.node->op == 3)
+        return js_call_fn(rt, v, obj, 0, 0u);
+    return v;
+}
+
+static void set_member(jsval_t obj, const char *key, unsigned klen, jsval_t v)
+{
+    if (obj.type == JSV_OBJ && obj.obj && obj.obj == s_global_obj) {
+        jsval_t key_v = v_str_dup(key, klen);
+
+        env_set(&env_global, key_v.str, klen, v);
+    }
+    if (obj.type == JSV_OBJ && obj.obj) {
+        unsigned i;
+        for (i = 0; i < obj.obj->count; ++i) {
+            if (obj.obj->keylens[i] == klen &&
+                memcmp(obj.obj->keys[i], key, klen) == 0) {
+                obj.obj->vals[i] = v;
+                return;
+            }
+        }
+        if (obj.obj->count < JS_OBJ_KEYS) {
+            /* duplicate the key bytes so the binding survives pool reuse */
+            jsval_t key_v = v_str_dup(key, klen);
+            obj.obj->keys[obj.obj->count] = key_v.str;
+            obj.obj->keylens[obj.obj->count] = klen;
+            obj.obj->vals[obj.obj->count] = v;
+            ++obj.obj->count;
+        }
+        return;
+    }
+    if (obj.type == JSV_EL) {
+        js_dom_el_set((int)obj.num, key, klen, v);
+        return;
+    }
+}
+
+/* --- Operators -------------------------------------------------------------- */
+
+static int is_string_eq(jsval_t a, jsval_t b)
+{
+    if (a.type == JSV_STR && b.type == JSV_STR)
+        return a.str_len == b.str_len &&
+               (a.str_len == 0 || memcmp(a.str, b.str, a.str_len) == 0);
+    return 0;
+}
+
+static int strict_eq(jsval_t a, jsval_t b)
+{
+    if (a.type != b.type) return 0;
+    switch (a.type) {
+    case JSV_NUM:  return a.num == b.num;
+    case JSV_STR:  return is_string_eq(a, b);
+    case JSV_BOOL: return !!a.boolean == !!b.boolean;
+    case JSV_NULL: case JSV_UNDEF: return 1;
+    case JSV_OBJ: case JSV_FN: case JSV_NATIVE: case JSV_EL:
+        return a.obj == b.obj && a.num == b.num &&
+               a.native == b.native && a.fn.node == b.fn.node;
+    }
+    return 0;
+}
+
+static int loose_eq(jsval_t a, jsval_t b)
+{
+    if (a.type == b.type) return strict_eq(a, b);
+    if ((a.type == JSV_NULL && b.type == JSV_UNDEF) ||
+        (a.type == JSV_UNDEF && b.type == JSV_NULL)) return 1;
+    if ((a.type == JSV_STR && b.type == JSV_NUM) ||
+        (a.type == JSV_NUM && b.type == JSV_STR))
+        return to_number(a) == to_number(b);
+    if (a.type == JSV_BOOL || b.type == JSV_BOOL)
+        return to_number(a) == to_number(b);
+    return 0;
+}
+
+/* --- Forward declarations -------------------------------------------------- */
+static jsval_t eval_node(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl);
+static jsval_t eval_node_impl(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl);
+static jsval_t call_function(jsrt_t *rt, jsval_t func, jsval_t thisv,
+                             jsobj_t *args, unsigned argc);
+static jsval_t eval_ident(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl);
+/* РЎС‚РµРїРµРЅСЊ Р±РµР· libm: С†РµР»С‹Р№ РїРѕРєР°Р·Р°С‚РµР»СЊ вЂ” РєРІР°РґСЂР°С‚Р°РјРё, РґСЂРѕР±РЅС‹Р№ вЂ” С‡РµСЂРµР· ln/exp. */
+static double js_ln(double x)
+{
+    double y, y2, term, sum = 0.0;
+
+    if (x <= 0.0) return 0.0;
+    y = (x - 1.0) / (x + 1.0);
+    y2 = y * y;
+    term = y;
+    for (int k = 1; k < 40; k += 2) {
+        sum += term / (double)k;
+        term *= y2;
+    }
+    return 2.0 * sum;
+}
+
+static double js_exp(double x)
+{
+    double term = 1.0, sum = 1.0;
+
+    for (int k = 1; k < 60; ++k) {
+        term *= x / (double)k;
+        sum += term;
+    }
+    return sum;
+}
+
+static double js_pow(double b, double e)
+{
+    long n;
+    double r = 1.0, base = b;
+
+    if (e == (double)(long)e && e > -2048.0 && e < 2048.0) {
+        n = (long)e;
+        if (n < 0) { base = 1.0 / base; n = -n; }
+        while (n > 0) {
+            if (n & 1) r *= base;
+            base *= base;
+            n >>= 1;
+        }
+        return r;
+    }
+    if (b < 0.0) return 0.0 / 0.0;
+    if (b == 0.0) return e > 0.0 ? 0.0 : 1.0;
+    return js_exp(e * js_ln(b));
+}
+
+static jsval_t eval_binop(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl);
+
+/* --- Exceptions ------------------------------------------------------------ */
+static jsval_t throw_val(jsrt_t *rt, jsval_t v)
+{
+    rt->throw_val = v;
+    rt->threw = 1;
+    return v;
+}
+
+/* eval_node: recursion-guarded entry. Every nested evaluation passes
+ * through here, so any AST - however machine-generated - bottoms out at
+ * JS_EVAL_MAX_DEPTH with a catchable RangeError instead of exhausting the
+ * C stack (the browser died with #PF on real Google pages). */
+static jsval_t eval_node(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    if (n && !ast_node_ok(n)) {
+        /* РЈР·РµР» РІРЅРµ РїСѓР»Р° AST: СЃР±РёС‚С‹Р№ СѓРєР°Р·Р°С‚РµР»СЊ. Р’РјРµСЃС‚Рѕ #PF вЂ”
+         * РёСЃРєР»СЋС‡РµРЅРёРµ СЃ Р°РґСЂРµСЃРѕРј СѓР·Р»Р° Рё РјРµСЃС‚РѕРј РІС‹Р·РѕРІР°. */
+        char mb[72];
+        unsigned mk = 0;
+        const char *pfx = "InternalError: bad node ";
+        unsigned long ret = (unsigned long)__builtin_return_address(0);
+
+        while (*pfx) mb[mk++] = *pfx++;
+        mk += hex_str(mb + mk, (unsigned long)n);
+        mb[mk++] = ' '; mb[mk++] = 'f'; mb[mk++] = 'r'; mb[mk++] = 'o';
+        mb[mk++] = 'm'; mb[mk++] = ' ';
+        mk += hex_str(mb + mk, ret);
+        *ctrl = CTRL_OK;
+        return throw_val(rt, v_str_dup(mb, mk));
+    }
+    if (++rt->eval_depth >= JS_EVAL_MAX_DEPTH) {
+        --rt->eval_depth;
+        *ctrl = CTRL_OK;
+        return throw_val(rt, v_str_dup("RangeError: expression too deep", 29));
+    }
+    {
+        jsval_t r = eval_node_impl(rt, env, n, ctrl);
+        --rt->eval_depth;
+        return r;
+    }
+}
+
+/* --- Evaluator ---------------------------------------------------------------- */
+
+/* Combine two values with + (the JS_PUNC_PLUS case body, shared with the
+ * iterative deep-chain folder below). */
+static jsval_t plus_combine(jsrt_t *rt, jsval_t a, jsval_t b)
+{
+    (void)rt;
+    if (a.type != JSV_STR && b.type != JSV_STR)
+        return v_num(to_number(a) + to_number(b));
+
+    /* string concatenation through the arena */
+    char ta[40];
+    char *buf;
+    unsigned la = a.str_len, lb = b.str_len, need;
+    if (s_str_used == 0xFFFFu) s_str_used = 0u;
+    if (a.type != JSV_STR) {
+        js_val_to_str(a, ta, sizeof ta);
+        la = 0;
+        while (ta[la]) ++la;
+    }
+    if (b.type != JSV_STR) {
+        js_val_to_str(b, ta, sizeof ta);
+        lb = 0;
+        while (ta[lb]) ++lb;
+    }
+    need = la + lb;
+    if (s_str_used + need + 1u <= JS_STR_ARENA_SIZE) {
+        buf = s_str_arena + s_str_used;
+        if (a.type == JSV_STR) {
+            for (unsigned i = 0; i < la; ++i) buf[i] = a.str[i];
+        } else {
+            js_val_to_str(a, buf, la + 1u);
+        }
+        if (b.type == JSV_STR) {
+            for (unsigned i = 0; i < lb; ++i) buf[la + i] = b.str[i];
+        } else {
+            js_val_to_str(b, buf + la, lb + 1u);
+        }
+        buf[need] = '\0';
+        s_str_used += need + 1u;
+        return v_str(buf, need);
+    }
+    return v_str("", 0);
+}
+
+/* Explicit left-spine stack for the iterative + folder. Static with a
+ * sentinel so it lands in .data (js.plib has no .bss on load). 4096 terms
+ * cover any realistic page; deeper chains fall back to recursion, where
+ * the eval-depth guard fails them gracefully. */
+static jsnode_t *s_plus_spine[4096] = { (jsnode_t *)0x1 };
+
+/* `a + b + c + ...` parses into a left-leaning tree, so a naive recursive
+ * eval recurses once per term and machine-generated 1000-term concats
+ * overflow the stack. Fold the left spine iteratively instead. */
+static jsval_t eval_plus_chain(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    const int spine_cap = (int)(sizeof(s_plus_spine) / sizeof(s_plus_spine[0]));
+    int sp = 0;
+    jsnode_t *cur = n;
+    jsval_t acc;
+
+    while (cur->op == JS_PUNC_PLUS && cur->a &&
+           cur->a->kind == JSN_BIN && cur->a->op == JS_PUNC_PLUS) {
+        if (sp < spine_cap) {
+            s_plus_spine[sp++] = cur;
+            cur = cur->a;
+        } else {
+            /* deeper than the fold stack: recurse, the eval-depth guard
+             * in eval_node bounds this safely */
+            return eval_binop(rt, env, cur, ctrl);
+        }
+    }
+
+    /* deepest + node whose left side is not itself a + chain */
+    acc = eval_binop(rt, env, cur, ctrl);
+    if (*ctrl || rt->threw) return acc;
+
+    while (sp > 0) {
+        jsnode_t *nd = s_plus_spine[--sp];
+        jsval_t bv = eval_node(rt, env, nd->b, ctrl);
+        if (*ctrl || rt->threw) return acc;
+        acc = plus_combine(rt, acc, bv);
+    }
+    return acc;
+}
+
+static jsval_t eval_binop(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    if (n->op == JS_PUNC_COMMA) {
+        (void)eval_node(rt, env, n->a, ctrl);
+        if (*ctrl || rt->threw) return v_undef();
+        return eval_node(rt, env, n->b, ctrl);
+    }
+    if (n->op == JS_PUNC_NULLISH) {
+        jsval_t a = eval_node(rt, env, n->a, ctrl);
+
+        if (*ctrl || rt->threw) return a;
+        if (a.type == JSV_NULL || a.type == JSV_UNDEF)
+            return eval_node(rt, env, n->b, ctrl);
+        return a;
+    }
+    if (n->op == JS_PUNC_ANDAND || n->op == JS_PUNC_OROR) {
+        /* short-circuit: return the operand value, not a bool */
+        jsval_t a = eval_node(rt, env, n->a, ctrl);
+        if (*ctrl || rt->threw) return a;
+        if (n->op == JS_PUNC_ANDAND) {
+            if (!v_truthy(a)) return a;
+        } else {
+            if (v_truthy(a)) return a;
+        }
+        return eval_node(rt, env, n->b, ctrl);
+    }
+
+    jsval_t a = eval_node(rt, env, n->a, ctrl);
+    if (*ctrl || rt->threw) return a;
+    jsval_t b = eval_node(rt, env, n->b, ctrl);
+    if (*ctrl || rt->threw) return b;
+
+    switch (n->op) {
+    case JS_PUNC_POW:
+        return v_num(js_pow(to_number(a), to_number(b)));
+    case JS_PUNC_PLUS: {
+        if (a.type == JSV_STR || b.type == JSV_STR) {
+            /* single + pair: combine through the arena (deep chains are
+             * folded iteratively in eval_plus_chain, see eval_node_impl) */
+            return plus_combine(rt, a, b);
+        }
+        return v_num(to_number(a) + to_number(b));
+    }
+    case JS_PUNC_MINUS: return v_num(to_number(a) - to_number(b));
+    case JS_PUNC_STAR:  return v_num(to_number(a) * to_number(b));
+    case JS_PUNC_SLASH: {
+        double d = to_number(b);
+        return v_num(d == 0.0 ? 0.0 : to_number(a) / d);
+    }
+    case JS_PUNC_MOD: {
+        int bb = (int)to_number(b);
+        if (bb == 0) return v_num(0.0);
+        return v_num((double)((int)to_number(a) % bb));
+    }
+    case JS_PUNC_LT: {
+        if (a.type == JSV_STR && b.type == JSV_STR) {
+            unsigned m = a.str_len < b.str_len ? a.str_len : b.str_len;
+            int r = memcmp(a.str, b.str, m);
+            if (r != 0) return v_bool(r < 0);
+            return v_bool(a.str_len < b.str_len);
+        }
+        return v_bool(to_number(a) < to_number(b));
+    }
+    case JS_PUNC_GT: {
+        if (a.type == JSV_STR && b.type == JSV_STR) {
+            unsigned m = a.str_len < b.str_len ? a.str_len : b.str_len;
+            int r = memcmp(a.str, b.str, m);
+            if (r != 0) return v_bool(r > 0);
+            return v_bool(a.str_len > b.str_len);
+        }
+        return v_bool(to_number(a) > to_number(b));
+    }
+    case JS_PUNC_LE: {
+        if (a.type == JSV_STR && b.type == JSV_STR) {
+            unsigned m = a.str_len < b.str_len ? a.str_len : b.str_len;
+            int r = memcmp(a.str, b.str, m);
+            if (r != 0) return v_bool(r <= 0);
+            return v_bool(a.str_len <= b.str_len);
+        }
+        return v_bool(to_number(a) <= to_number(b));
+    }
+    case JS_PUNC_GE: {
+        if (a.type == JSV_STR && b.type == JSV_STR) {
+            unsigned m = a.str_len < b.str_len ? a.str_len : b.str_len;
+            int r = memcmp(a.str, b.str, m);
+            if (r != 0) return v_bool(r >= 0);
+            return v_bool(a.str_len >= b.str_len);
+        }
+        return v_bool(to_number(a) >= to_number(b));
+    }
+    case JS_PUNC_EQ:    return v_bool(loose_eq(a, b));
+    case JS_PUNC_NE:    return v_bool(!loose_eq(a, b));
+    case JS_PUNC_STREQ: return v_bool(strict_eq(a, b));
+    case JS_PUNC_STRNE: return v_bool(!strict_eq(a, b));
+    case JS_PUNC_AMP:   return v_num((double)((int)to_number(a) & (int)to_number(b)));
+    case JS_PUNC_PIPE:  return v_num((double)((int)to_number(a) | (int)to_number(b)));
+    case JS_PUNC_CARET: return v_num((double)((int)to_number(a) ^ (int)to_number(b)));
+    case JS_PUNC_SHL:   return v_num((double)((int)to_number(a) << (int)to_number(b)));
+    case JS_PUNC_SHR:   return v_num((double)((int)to_number(a) >> (int)to_number(b)));
+    case JS_PUNC_USHR:  return v_num((double)((unsigned)to_number(a) >> (int)to_number(b)));
+    case JS_OP_INSTANCEOF: return v_bool(a.type == JSV_OBJ || a.type == JSV_EL);
+    case JS_OP_IN: {
+        /* "key" in obj */
+        if (b.type == JSV_OBJ && b.obj) {
+            unsigned i;
+            for (i = 0; i < b.obj->count; ++i) {
+                if (b.obj->keylens[i] == a.str_len &&
+                    memcmp(b.obj->keys[i], a.str, a.str_len) == 0)
+                    return v_bool(1);
+            }
+            return v_bool(0);
+        }
+        return v_bool(0);
+    }
+    default:
+        return v_undef();
+    }
+}
+
+/* РўРµРєСѓС‰РµРµ Р·РЅР°С‡РµРЅРёРµ С†РµР»Рё РїСЂРёСЃРІР°РёРІР°РЅРёСЏ вЂ” РґР»СЏ ||= / &&= / ??=. */
+static jsval_t read_target(jsrt_t *rt, jsenv_t *env, jsnode_t *t, int *ctrl)
+{
+    if (t->kind == JSN_IDENT) {
+        jsval_t v;
+
+        if (env_find(env, t->name, t->name_len, &v)) return v;
+        return v_undef();
+    }
+    if (t->kind == JSN_MEMBER) {
+        jsval_t obj = eval_node(rt, env, t->a, ctrl);
+
+        if (*ctrl || rt->threw) return obj;
+        if (t->is_index) {
+            jsval_t idx = eval_node(rt, env, t->b, ctrl);
+            char buf[32];
+
+            if (*ctrl || rt->threw) return v_undef();
+            if (idx.type == JSV_STR) return get_member(obj, idx.str, idx.str_len);
+            fmt_double(to_number(idx), buf, sizeof buf);
+            return get_member(obj, buf, (unsigned)strlen(buf));
+        }
+        return get_member(obj, t->b->name, t->b->name_len);
+    }
+    return v_undef();
+}
+
+static jsval_t eval_assignment(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    jsval_t v;
+
+    if (n->op == JS_PUNC_NULLISH_EQ || n->op == JS_PUNC_OR_EQ ||
+        n->op == JS_PUNC_AND_EQ) {
+        jsval_t cur = read_target(rt, env, n->a, ctrl);
+        int do_assign;
+
+        if (*ctrl || rt->threw) return cur;
+        if (n->op == JS_PUNC_NULLISH_EQ)
+            do_assign = (cur.type == JSV_NULL || cur.type == JSV_UNDEF);
+        else if (n->op == JS_PUNC_OR_EQ)
+            do_assign = !v_truthy(cur);
+        else
+            do_assign = v_truthy(cur);
+        if (!do_assign) return cur;
+        {
+            jsnode_t plain = *n;
+
+            plain.op = JS_PUNC_ASSIGN;
+            return eval_assignment(rt, env, &plain, ctrl);
+        }
+    }
+
+    v = eval_node(rt, env, n->b, ctrl);
+    if (*ctrl || rt->threw) return v;
+
+    if (n->a->kind == JSN_IDENT) {
+        /* plain variable assignment (this included) */
+        if (env_mutate(env, n->a->name, n->a->name_len, v)) return v;
+        env_set(env, n->a->name, n->a->name_len, v);
+        return v;
+    }
+    if (n->a->kind == JSN_MEMBER) {
+        jsval_t obj = eval_node(rt, env, n->a->a, ctrl);
+        if (*ctrl || rt->threw) return v;
+        if (n->a->is_index) {
+            jsval_t idx = eval_node(rt, env, n->a->b, ctrl);
+            if (*ctrl || rt->threw) return v;
+            if (idx.type == JSV_STR) {
+                set_member(obj, idx.str, idx.str_len, v);
+            } else {
+                char buf[32];
+                fmt_double(to_number(idx), buf, sizeof buf);
+                set_member(obj, buf, (unsigned)strlen(buf), v);
+            }
+        } else {
+            set_member(obj, n->a->b->name, n->a->b->name_len, v);
+        }
+        return v;
+    }
+    return v;
+}
+
+/* --- spread (...) ------------------------------------------------------- */
+static int key_is_index(const char *k, unsigned kl)
+{
+    unsigned i;
+
+    if (!kl) return 0;
+    for (i = 0; i < kl; ++i)
+        if (k[i] < '0' || k[i] > '9') return 0;
+    return 1;
+}
+
+/* РСЌР»РµРјРµРЅС‚С‹ РјР°СЃСЃРёРІР° src РґРѕРїРёСЃР°С‚СЊ РІ РјР°СЃСЃРёРІ dst СЃ РёРЅРґРµРєСЃР° *idx */
+static void spread_array(jsval_t dst, jsval_t src, unsigned *idx)
+{
+    unsigned k;
+
+    if (src.type != JSV_OBJ || !src.obj) return;
+    for (k = 0; k < src.obj->count; ++k) {
+        char buf[12];
+
+        if (!key_is_index(src.obj->keys[k], src.obj->keylens[k])) continue;
+        js_dtoa((double)(*idx), buf, sizeof buf);
+        set_member(dst, buf, (unsigned)strlen(buf), src.obj->vals[k]);
+        ++(*idx);
+    }
+}
+
+static void spread_args(jsobj_t *args, jsval_t src)
+{
+    unsigned k;
+
+    if (src.type != JSV_OBJ || !src.obj) return;
+    for (k = 0; k < src.obj->count; ++k) {
+        if (!key_is_index(src.obj->keys[k], src.obj->keylens[k])) continue;
+        if (args->count < JS_OBJ_KEYS) {
+            args->vals[args->count] = src.obj->vals[k];
+            ++args->count;
+        }
+    }
+}
+
+static void spread_object(jsval_t dst, jsval_t src)
+{
+    unsigned k;
+
+    if (src.type != JSV_OBJ || !src.obj) return;
+    for (k = 0; k < src.obj->count; ++k)
+        set_member(dst, src.obj->keys[k], src.obj->keylens[k], src.obj->vals[k]);
+}
+
+static jsval_t eval_call(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    jsval_t callee = eval_node(rt, env, n->a, ctrl);
+    if (*ctrl || rt->threw) return callee;
+    if (n->op == 1 && (callee.type == JSV_NULL || callee.type == JSV_UNDEF))
+        return v_undef();                     /* a?.(): null-safe call */
+    jsval_t thisv = v_undef();
+
+    /* super(...) РІ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂРµ РєР»Р°СЃСЃР°: РІС‹Р·С‹РІР°РµРј Р±Р°Р·РѕРІС‹Р№ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ СЃ С‚РµРј Р¶Рµ this. */
+    if (n->a && n->a->kind == JSN_IDENT && n->a->name_len == 7u &&
+        n->a->name[0] == '_' && n->a->name[1] == '_' &&
+        n->a->name[2] == 's' && n->a->name[3] == 'u' &&
+        n->a->name[4] == 'p' && n->a->name[5] == 'e' &&
+        n->a->name[6] == 'r') {
+        jsnode_t tn = {0};
+        jsval_t th;
+        jsobj_t sargs;
+        unsigned k2;
+
+        tn.kind = JSN_IDENT;
+        tn.name = "this";
+        tn.name_len = 4;
+        th = eval_ident(rt, env, &tn, ctrl);
+        sargs.count = 0;
+        for (k2 = 0; k2 < n->child_count; ++k2) {
+            jsval_t a = eval_node(rt, env, n->children[k2], ctrl);
+
+            if (*ctrl || rt->threw) return a;
+            if (sargs.count < JS_OBJ_KEYS) { sargs.vals[sargs.count] = a; ++sargs.count; }
+        }
+        if (callee.type != JSV_FN) return th;
+        (void)call_function(rt, callee, th, &sargs, sargs.count);
+        return th;
+    }
+
+    if (n->op == 99) {                       /* new Foo(args) */
+        jsobj_t args; args.count = 0;
+        unsigned i;
+        for (i = 0; i < n->child_count; ++i) {
+            jsval_t a = eval_node(rt, env, n->children[i], ctrl);
+            if (*ctrl || rt->threw) return a;
+            if (n->children[i]->op == JS_OP_SPREAD) spread_args(&args, a);
+            else if (args.count < JS_OBJ_KEYS) { args.vals[args.count] = a; ++args.count; }
+        }
+        if (callee.type == JSV_OBJ && callee.obj) {
+            /* new <РѕР±СЉРµРєС‚ СЃ __new>(...) вЂ” С‚Р°Рє СѓСЃС‚СЂРѕРµРЅС‹ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂС‹ СЃРѕ СЃС‚Р°С‚РёРєР°РјРё (Promise) */
+            int found = 0;
+            unsigned k;
+
+            for (k = 0; k < callee.obj->count; ++k) {
+                const char *key = callee.obj->keys[k];
+
+                if (callee.obj->keylens[k] == 5u && key[0] == '_' &&
+                    key[1] == '_' && key[2] == 'n' && key[3] == 'e' &&
+                    key[4] == 'w') {
+                    jsval_t nthis = js_obj_new();
+                    jsval_t ctor = callee.obj->vals[k];
+
+                    found = 1;
+                    if (ctor.type == JSV_NATIVE)
+                        return ctor.native(rt, 0, &nthis, &args, args.count);
+                }
+            }
+            if (found) return js_obj_new();
+        }
+        if (callee.type == JSV_NATIVE) {
+            jsval_t nthis = js_obj_new();
+
+            return callee.native(rt, 0, &nthis, &args, args.count);
+        }
+        if (callee.type != JSV_FN) return js_obj_new();  /* unknown ctor */
+        jsval_t inst = js_obj_new();
+        jsval_t r = call_function(rt, callee, inst, &args, args.count);
+        if (rt->threw) return r;
+        if (r.type == JSV_OBJ || r.type == JSV_EL) return r;
+        return inst;
+    }
+
+    /* member call: pass the stashed receiver as `this` */
+    if (n->a->kind == JSN_MEMBER) thisv = recv_pop();
+
+    jsobj_t args; args.count = 0;
+    unsigned i;
+    for (i = 0; i < n->child_count; ++i) {
+        jsval_t a = eval_node(rt, env, n->children[i], ctrl);
+        if (*ctrl || rt->threw) return a;
+        if (n->children[i]->op == JS_OP_SPREAD) spread_args(&args, a);
+        else if (args.count < JS_OBJ_KEYS) { args.vals[args.count] = a; ++args.count; }
+    }
+    return call_function(rt, callee, thisv, &args, args.count);
+}
+
+static jsval_t call_function(jsrt_t *rt, jsval_t func, jsval_t thisv,
+                             jsobj_t *args, unsigned argc)
+{
+    if (func.type == JSV_NATIVE)
+        return func.native(rt, 0, &thisv, args, argc);
+    if (func.type == JSV_OBJ && func.obj) {
+        /* РѕР±СЉРµРєС‚-РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ СЃ __call: Array(n), Promise(...) Рё С‚.Рї. */
+        for (unsigned ci = 0; ci < func.obj->count; ++ci) {
+            if (func.obj->keylens[ci] == 6u &&
+                memcmp(func.obj->keys[ci], "__call", 6u) == 0) {
+                jsval_t f = func.obj->vals[ci];
+
+                if (f.type == JSV_NATIVE)
+                    return f.native(rt, 0, &thisv, args, argc);
+                return call_function(rt, f, thisv, args, argc);
+            }
+        }
+        return v_undef();
+    }
+    if (func.type != JSV_FN) return v_undef();
+    if (rt->call_depth >= JS_MAX_CALL_DEPTH) {
+        return throw_val(rt, v_str_dup("RangeError: too much recursion", 28));
+    }
+
+    /* take an environment from the pool (keeps the C stack flat) */
+    int pool_idx = env_pool_alloc();
+    if (pool_idx < 0) {
+        return throw_val(rt, v_str_dup("RangeError: call depth exceeded", 28));
+    }
+    jsenv_t *local = &s_env_pool[pool_idx];
+    jsobj_t *frame_args = &s_args_pool[pool_idx];
+    local->parent = func.fn.closure;
+    local->count = 0;
+    *frame_args = *args;                      /* arguments object-ish */
+    frame_args->count = argc < JS_OBJ_KEYS ? argc : JS_OBJ_KEYS;
+    /* arguments[i] Рё arguments.length: Р·Р°РїРѕР»РЅСЏРµРј С‡РёСЃР»РѕРІС‹Рµ РєР»СЋС‡Рё */
+    for (unsigned ai = 0; ai < frame_args->count; ++ai) {
+        frame_args->keys[ai] = s_idx_key[ai];
+        frame_args->keylens[ai] = (ai < 10) ? 1u : 2u;
+    }
+
+    jsnode_t *f = func.fn.node;
+    unsigned i;
+    for (i = 0; i < f->child_count; ++i) {   /* f->children = params */
+        jsnode_t *p = f->children[i];
+        jsval_t a;
+
+        if (p->op == JS_OP_SPREAD) {
+            /* (...rest) => ...: РІРµСЂРЅС‘Рј РѕСЃС‚Р°С‚РѕРє Р°СЂРіСѓРјРµРЅС‚РѕРІ РјР°СЃСЃРёРІРѕРј */
+            jsval_t rest = js_obj_new();
+            unsigned ri = 0;
+
+            js_obj_mark_array(rest);
+            for (unsigned k = i; k < argc; ++k) {
+                char kb[16];
+
+                fmt_double((double)ri, kb, sizeof kb);
+                set_member(rest, kb, (unsigned)strlen(kb), args->vals[k]);
+                ++ri;
+            }
+            env_set(local, p->name, p->name_len, rest);
+            break;
+        }
+        a = (i < argc) ? args->vals[i] : v_undef();
+        if (a.type == JSV_UNDEF && p->b) {
+            int c3 = CTRL_OK;
+
+            a = eval_node(rt, local, p->b, &c3);
+            if (rt->threw) return a;
+        }
+        env_set(local, p->name, p->name_len, a);
+    }
+    env_set(local, "this", 4u, thisv);
+    /* РљР»Р°СЃСЃ СЃ extends: Р±Р°Р·РѕРІС‹Р№ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ РІС‹С‡РёСЃР»СЏРµРј РІ Р·Р°РјС‹РєР°РЅРёРё Рё РєР»Р°РґС‘Рј РєР°Рє __super,
+     * С‡С‚РѕР±С‹ super(...) РІ С‚РµР»Рµ СЂР°Р±РѕС‚Р°Р» Р±РµР· РїСЂРѕС‚РѕС‚РёРїРѕРІ. */
+    if (f->c) {
+        int c2 = CTRL_OK;
+        jsval_t pv = eval_node(rt, func.fn.closure, f->c, &c2);
+
+        if (!rt->threw) env_set(local, "__super", 7u, pv);
+    }
+    env_set(local, "arguments", 9u, v_num(0.0));   /* placeholder */
+    /* patch: arguments as object value */
+    for (unsigned si = 0; si < local->count; ++si) {
+        if (local->nlen[si] == 9u && memcmp(local->names[si], "arguments", 9u) == 0) {
+            jsval_t av; av = js_val_undef();
+            av.type = JSV_OBJ; av.obj = frame_args;
+            local->slots[si] = av;
+        }
+    }
+
+    ++rt->call_depth;
+    int ctrl = CTRL_OK;
+    jsval_t r = eval_node(rt, local, f->b, &ctrl);
+    --rt->call_depth;
+    env_pool_release(pool_idx);
+    if (rt->threw) return r;
+    if (ctrl == CTRL_RET) return r;
+    return v_undef();
+}
+
+static jsval_t eval_ident(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    jsval_t v;
+    (void)rt; (void)ctrl;
+    if (env_find(env, n->name, n->name_len, &v)) return v;
+    if (n->name_len == 9u && memcmp(n->name, "undefined", 9u) == 0)
+        return v_undef();
+    if (n->name_len == 3u && memcmp(n->name, "NaN", 3u) == 0)
+        return v_num(0.0 / 0.0);
+    if (n->name_len == 8u && memcmp(n->name, "Infinity", 8u) == 0)
+        return v_num(1.0 / 0.0);
+    return v_undef();
+}
+
+static jsval_t eval_node_impl(jsrt_t *rt, jsenv_t *env, jsnode_t *n, int *ctrl)
+{
+    *ctrl = CTRL_OK;
+    if (!n || rt->threw) return v_undef();
+    if (++rt->ops > JS_OPS_LIMIT) {
+        *ctrl = CTRL_OK;
+        return throw_val(rt, v_str_dup("Error: script budget exceeded", 29));
+    }
+
+    switch (n->kind) {
+    case JSN_LITERAL:
+        if (n->lit_kind == JSL_NUM) return v_num(n->num);
+        if (n->lit_kind == JSL_STR)
+            return js_str_decode_escapes(n->str ? n->str : "", n->str_len);
+        if (n->lit_kind == JSL_BOOL) return v_bool(n->num != 0.0);
+        if (n->lit_kind == JSL_NULL) return v_null();
+        if (n->lit_kind == JSL_REGEX) {
+            /* stub RegExp: scripts can build one, .test() answers false */
+            jsval_t re = js_obj_new();
+            js_obj_set(re, "source",
+                       v_str(n->str ? n->str : "", n->str_len));
+            js_obj_set(re, "global", v_bool(0));
+            js_obj_set(re, "ignoreCase", v_bool(0));
+            js_obj_set(re, "multiline", v_bool(0));
+            js_obj_set(re, "lastIndex", v_num(0.0));
+            js_obj_set(re, "test", js_func_native(js_regex_test_stub));
+            js_obj_set(re, "exec", js_func_native(js_regex_exec_stub));
+            js_obj_set(re, "compile", js_func_native(js_regex_exec_stub));
+            return re;
+        }
+        if (n->lit_kind == JSL_ARR) {
+            /* array literal -> JSV_OBJ with "0".."n" keys */
+            jsval_t arr = js_obj_new();
+
+            js_obj_mark_array(arr);
+            unsigned next = 0u;
+            for (unsigned i = 0; i < n->child_count; ++i) {
+                jsval_t e = eval_node(rt, env, n->children[i], ctrl);
+                char idx[12];
+                if (*ctrl || rt->threw) return e;
+                if (n->children[i]->op == JS_OP_SPREAD) {
+                    spread_array(arr, e, &next);
+                    continue;
+                }
+                js_dtoa((double)next, idx, sizeof idx);
+                set_member(arr, idx, (unsigned)strlen(idx), e);
+                ++next;
+            }
+            return arr;
+        }
+        if (n->lit_kind == JSL_OBJ) {
+            /* object literal: children = key/value pairs */
+            jsval_t obj = js_obj_new();
+            for (unsigned i = 0; i + 1u < n->child_count; i += 2u) {
+                jsnode_t *kn = n->children[i];
+
+                if (kn->op == JS_OP_SPREAD) {
+                    jsval_t sv = eval_node(rt, env, kn, ctrl);
+
+                    if (*ctrl || rt->threw) return sv;
+                    spread_object(obj, sv);
+                    continue;
+                }
+                char kbuf[48];
+                const char *kp;
+                unsigned kl;
+                if (kn->kind != JSN_LITERAL) {
+                    /* {[expr]: value} вЂ” РІС‹С‡РёСЃР»СЏРµРј РєР»СЋС‡ */
+                    jsval_t ke = eval_node(rt, env, kn, ctrl);
+
+                    if (*ctrl || rt->threw) return ke;
+                    js_val_to_str(ke, kbuf, sizeof kbuf);
+                    kp = kbuf;
+                    kl = (unsigned)strlen(kbuf);
+                } else if (kn->lit_kind == JSL_NUM) {
+                    js_dtoa(kn->num, kbuf, sizeof kbuf);
+                    kp = kbuf; kl = (unsigned)strlen(kbuf);
+                } else {
+                    kp = kn->str ? kn->str : "";
+                    kl = kn->str_len;
+                    if (kl > sizeof kbuf - 1u) kl = sizeof kbuf - 1u;
+                    for (unsigned j = 0; j < kl; ++j) kbuf[j] = kp[j];
+                    kbuf[kl] = '\0';
+                    kp = kbuf;
+                }
+                jsval_t v = eval_node(rt, env, n->children[i + 1u], ctrl);
+                if (*ctrl || rt->threw) return v;
+                jsval_t key_v = v_str_dup(kp, kl);
+                set_member(obj, key_v.str, kl, v);
+            }
+            return obj;
+        }
+        return v_undef();
+
+    case JSN_IDENT:
+        return eval_ident(rt, env, n, ctrl);
+
+    case JSN_UNARY: {
+        if (!n->b) return v_undef();
+        if (n->op == JS_PUNC_INC || n->op == JS_PUNC_DEC) {
+            /* prefix ++/-- : read, mutate, return new value */
+            jsval_t v = eval_node(rt, env, n->b, ctrl);
+            if (*ctrl || rt->threw) return v;
+            jsval_t nv = v_num(to_number(v) + (n->op == JS_PUNC_INC ? 1.0 : -1.0));
+            if (n->b->kind == JSN_IDENT) {
+                if (!env_mutate(env, n->b->name, n->b->name_len, nv))
+                    env_set(env, n->b->name, n->b->name_len, nv);
+            } else if (n->b->kind == JSN_MEMBER) {
+                int member_is_index = n->b->is_index;
+                jsval_t obj = eval_node(rt, env, n->b->a, ctrl);
+                if (*ctrl || rt->threw) return v;
+                if (member_is_index) {
+                    jsval_t idx = eval_node(rt, env, n->b->b, ctrl);
+                    char buf[32];
+                    fmt_double(to_number(idx), buf, sizeof buf);
+                    set_member(obj, buf, (unsigned)strlen(buf), nv);
+                } else {
+                    set_member(obj, n->b->b->name, n->b->b->name_len, nv);
+                }
+            }
+            /* postfix returns the old value; prefix returns the new one */
+            return (n->is_index && n->b->kind != JSN_MEMBER) ? v : nv;
+        }
+        jsval_t v = eval_node(rt, env, n->b, ctrl);
+        if (*ctrl || rt->threw) return v;
+        if (n->op == JS_PUNC_MINUS) return v_num(-to_number(v));
+        if (n->op == JS_PUNC_PLUS)  return v_num(to_number(v));
+        if (n->op == JS_PUNC_NOT) return v_bool(!v_truthy(v));
+        if (n->op == JS_PUNC_TILDE)
+            return v_num((double)(~(int)to_number(v)));
+        if (n->op == JS_KW_TYPEOF) {
+            const char *tn = (v.type==JSV_NUM)?"number":(v.type==JSV_STR)?"string":
+                             (v.type==JSV_BOOL)?"boolean":(v.type==JSV_FN)?"function":
+                             (v.type==JSV_OBJ)?"object":(v.type==JSV_NATIVE)?"function":
+                             (v.type==JSV_EL)?"object":
+                             (v.type==JSV_UNDEF)?"undefined":
+                             (v.type==JSV_NULL)?"object":"object";
+            return v_str(tn, (unsigned)strlen(tn));
+        }
+        if (n->op == JS_KW_DELETE) {
+            if (n->b->kind == JSN_MEMBER && n->b->a) {
+                jsval_t obj = eval_node(rt, env, n->b->a, ctrl);
+                if (*ctrl || rt->threw) return v_bool(1);
+                if (obj.type == JSV_OBJ && obj.obj) {
+                    jsobj_t *o = obj.obj;
+                    for (unsigned i = 0; i < o->count; ++i) {
+                        const char *k = n->b->is_index ? o->keys[i] : n->b->b->name;
+                        unsigned kl = n->b->is_index ? o->keylens[i] : n->b->b->name_len;
+                        (void)k; (void)kl;
+                    }
+                    /* simple removal: overwrite with undef, keep order */
+                    if (!n->b->is_index) {
+                        for (unsigned i = 0; i < o->count; ++i) {
+                            if (o->keylens[i] == n->b->b->name_len &&
+                                memcmp(o->keys[i], n->b->b->name,
+                                       n->b->b->name_len) == 0) {
+                                o->vals[i] = v_undef();
+                                return v_bool(1);
+                            }
+                        }
+                    }
+                }
+            }
+            return v_bool(1);
+        }
+        if (n->op == JS_KW_VOID) return v_undef();
+        if (n->op == JS_KW_NEW) return v;   /* handled by JSN_CALL */
+        return v;
+    }
+
+    case JSN_BIN:
+        if (n->op == JS_OP_COMMA) {
+            jsval_t left = eval_node(rt, env, n->a, ctrl);
+
+            if (*ctrl || rt->threw) return left;
+            return eval_node(rt, env, n->b, ctrl);
+        }
+        /* long left-leaning `a + b + c + ...` chains must NOT be evaluated
+         * recursively: eval_binop would descend the left spine (one C frame
+         * per term) and machine-generated 1000-term concats overflowed the
+         * stack. Intercept BEFORE operand evaluation and fold iteratively.
+         * Right-leaning chains are bounded by the parse depth cap. */
+        if (n->op == JS_PUNC_PLUS && n->a &&
+            n->a->kind == JSN_BIN && n->a->op == JS_PUNC_PLUS)
+            return eval_plus_chain(rt, env, n, ctrl);
+        return eval_binop(rt, env, n, ctrl);
+
+    case JSN_ASSIGN:
+        return eval_assignment(rt, env, n, ctrl);
+
+    case JSN_MEMBER: {
+        jsval_t obj = eval_node(rt, env, n->a, ctrl);
+        if (*ctrl || rt->threw) return obj;
+        if (n->op == 1 && (obj.type == JSV_NULL || obj.type == JSV_UNDEF))
+            return v_undef();                 /* a?.b: null-safe */
+        if (n->is_index) {
+            jsval_t idx = eval_node(rt, env, n->b, ctrl);
+            if (*ctrl || rt->threw) return v_undef();
+            if (idx.type == JSV_STR)
+                return member_read(rt, obj, idx.str, idx.str_len);
+            {
+                char buf[32];
+                fmt_double(to_number(idx), buf, sizeof buf);
+                return member_read(rt, obj, buf, (unsigned)strlen(buf));
+            }
+        }
+        if (obj.type == JSV_OBJ || obj.type == JSV_STR || obj.type == JSV_EL ||
+            obj.type == JSV_FN || obj.type == JSV_NATIVE)
+            return member_read(rt, obj, n->b->name, n->b->name_len);
+        return v_undef();
+    }
+
+    case JSN_CALL:
+        return eval_call(rt, env, n, ctrl);
+
+    case JSN_FUNCTION: {
+        jsval_t f = js_val_undef();
+        f.type = JSV_FN; f.fn.node = n; f.fn.closure = env;
+        env_pool_retain(env);   /* the closure keeps its frame alive */
+        return f;
+    }
+    case JSN_RETURN: {
+        if (n->a) {
+            jsval_t r = eval_node(rt, env, n->a, ctrl);
+            if (rt->threw) return r;
+            *ctrl = CTRL_RET;
+            return r;
+        }
+        *ctrl = CTRL_RET;
+        return v_undef();
+    }
+    case JSN_BREAK:
+        *ctrl = CTRL_BRK;
+        return v_undef();
+    case JSN_CONTINUE:
+        *ctrl = CTRL_CTN;
+        return v_undef();
+    case JSN_THROW: {
+        jsval_t v = eval_node(rt, env, n->b, ctrl);
+        if (rt->threw) return v;
+        return throw_val(rt, v);
+    }
+    case JSN_TRY: {
+        /* children: 0 = try block, 1 = catch param, 2 = catch block,
+         * 3 = finally block (absent when child_count == 3) */
+        jsval_t r = v_undef();
+        r = eval_node(rt, env, n->children[0], ctrl);
+        if (rt->threw) {
+            /* run the catch with the exception bound to its parameter;
+             * the frame comes from the pool so bindings survive the block */
+            rt->threw = 0;
+            if (n->child_count >= 3u && n->children[2]) {
+                int cidx = env_pool_alloc();
+                if (cidx < 0) return r;
+                jsenv_t *catch_env = &s_env_pool[cidx];
+                catch_env->parent = env;
+                catch_env->count = 0;
+                {
+                    jsnode_t *param = n->children[1];
+                    if (param && param->kind == JSN_IDENT)
+                        env_set(catch_env, param->name, param->name_len,
+                                rt->throw_val);
+                }
+                r = eval_node(rt, catch_env, n->children[2], ctrl);
+                env_pool_release(cidx);
+            }
+        }
+        if (!rt->threw && n->child_count >= 4u && n->children[3])
+            (void)eval_node(rt, env, n->children[3], ctrl);
+        return r;
+    }
+    case JSN_SWITCH: {
+        /* children[0] = discriminant, children 1.. = case groups */
+        jsval_t disc = eval_node(rt, env, n->children[0], ctrl);
+        if (*ctrl || rt->threw) return disc;
+        int matched = -1, default_at = -1;
+        jsval_t r = v_undef();
+        for (unsigned i = 1u; i < n->child_count; ++i) {
+            jsnode_t *g = n->children[i];
+            if (!g->a) { default_at = (int)i; continue; }
+            int c2 = CTRL_OK;
+            jsval_t cv = eval_node(rt, env, g->a, &c2);
+            if (rt->threw) return disc;
+            if (strict_eq(disc, cv)) { matched = (int)i; break; }
+        }
+        if (matched < 0) matched = default_at;
+        if (matched < 0) return v_undef();
+        for (int i = matched; i < (int)n->child_count; ++i) {
+            jsnode_t *g = n->children[i];
+            r = eval_node(rt, env, g, ctrl);
+            if (rt->threw) return r;
+            if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+            if (*ctrl == CTRL_RET) return r;
+        }
+        return r;
+    }
+    case JSN_IF: {
+        jsval_t c = eval_node(rt, env, n->a, ctrl);
+        if (*ctrl || rt->threw) return c;
+        return eval_node(rt, env, v_truthy(c) ? n->b : n->c, ctrl);
+    }
+    case JSN_WHILE: {
+        jsval_t r = v_undef();
+        for (;;) {
+            jsval_t c = eval_node(rt, env, n->a, ctrl);
+            if (*ctrl || rt->threw) return c;
+            if (!v_truthy(c)) return r;
+            r = eval_node(rt, env, n->b, ctrl);
+            if (rt->threw) return r;
+            if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+            if (*ctrl == CTRL_CTN) { *ctrl = CTRL_OK; continue; }
+            if (*ctrl == CTRL_RET) return r;
+        }
+    }
+    case JSN_DOWHILE: {
+        jsval_t r = v_undef();
+        for (;;) {
+            r = eval_node(rt, env, n->children[0], ctrl);
+            if (rt->threw) return r;
+            if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+            if (*ctrl == CTRL_CTN) *ctrl = CTRL_OK;
+            else if (*ctrl == CTRL_RET) return r;
+            jsval_t c = eval_node(rt, env, n->a, ctrl);
+            if (*ctrl || rt->threw) return c;
+            if (!v_truthy(c)) return r;
+        }
+    }
+    case JSN_FORIN: {
+        jsval_t r = v_undef();
+        jsval_t obj = eval_node(rt, env, n->b, ctrl);
+        if (*ctrl || rt->threw) return obj;
+        if (obj.type == JSV_OBJ && obj.obj) {
+            const char *keys[JS_OBJ_KEYS];
+            unsigned keyl[JS_OBJ_KEYS];
+            jsval_t vals[JS_OBJ_KEYS];
+            int is_of = (n->op == JS_OP_OF);
+            unsigned kc = 0;
+            for (unsigned i = 0; i < obj.obj->count && kc < JS_OBJ_KEYS; ++i) {
+                if (is_of) {
+                    /* for...of: С‚РѕР»СЊРєРѕ СЌР»РµРјРµРЅС‚С‹ РјР°СЃСЃРёРІР° */
+                    if (obj.obj->is_map == 1u || obj.obj->is_map == 2u) {
+                        /* Map/Set: пропускаем методы (нативные функции) */
+                        if (obj.obj->vals[i].type == JSV_NATIVE)
+                            continue;
+                        if (obj.obj->is_map == 1u) {
+                            /* Map: отдаём пару [key, value] */
+                            jsval_t pair = js_obj_new();
+
+                            js_obj_mark_array(pair);
+                            js_obj_set(pair, "0", js_val_str(obj.obj->keys[i],
+                                                             obj.obj->keylens[i]));
+                            js_obj_set(pair, "1", obj.obj->vals[i]);
+                            vals[kc] = pair;
+                            ++kc;
+                            continue;
+                        }
+                        /* Set: значения лежат в ключах */
+                        vals[kc] = js_val_str(obj.obj->keys[i],
+                                              obj.obj->keylens[i]);
+                        ++kc;
+                        continue;
+                    }
+                    if (!key_is_index(obj.obj->keys[i], obj.obj->keylens[i]))
+                        continue;
+                    vals[kc] = obj.obj->vals[i];
+                    ++kc;
+                } else {
+                    keys[kc] = obj.obj->keys[i];
+                    keyl[kc] = obj.obj->keylens[i];
+                    ++kc;
+                }
+            }
+            for (unsigned i = 0; i < kc; ++i) {
+                jsval_t k = is_of ? vals[i] : v_str(keys[i], keyl[i]);
+                /* assign the key to the loop variable */
+                jsnode_t *target = n->a;
+                if (target && target->kind == JSN_VAR &&
+                    target->child_count >= 1u &&
+                    target->children[0]->kind == JSN_LITERAL &&
+                    target->children[0]->lit_kind == JSL_ARR &&
+                    k.type == JSV_OBJ && k.obj) {
+                    /* for (let [a,b] of X): распаковать массивный паттерн */
+                    jsnode_t *pat = target->children[0];
+                    for (unsigned ci = 0; ci < pat->child_count; ++ci) {
+                        jsnode_t *dst = pat->children[ci];
+                        if (!dst || dst->kind != JSN_IDENT) continue;
+                        char kb[16];
+                        fmt_double((double)ci, kb, sizeof kb);
+                        env_set(env, dst->name, dst->name_len,
+                                js_obj_get(k, kb));
+                    }
+                    r = eval_node(rt, env, n->children[0], ctrl);
+                    if (rt->threw) return r;
+                    if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+                    if (*ctrl == CTRL_CTN) { *ctrl = CTRL_OK; continue; }
+                    if (*ctrl == CTRL_RET) return r;
+                    continue;
+                }
+                if (target && target->kind == JSN_VAR &&
+                    target->child_count == 1u &&
+                    target->children[0]->kind == JSN_IDENT) {
+                    jsnode_t *idn = target->children[0];
+                    env_set(env, idn->name, idn->name_len, k);
+                } else if (target && target->kind == JSN_IDENT) {
+                    env_set(env, target->name, target->name_len, k);
+                } else if (target && target->kind == JSN_LITERAL &&
+                           target->lit_kind == JSL_ARR && k.type == JSV_OBJ &&
+                           k.obj) {
+                    /* for (let [a,b] of X): распаковать элемент по индексам */
+                    for (unsigned ci = 0; ci < target->child_count; ++ci) {
+                        jsnode_t *dst = target->children[ci];
+
+                        if (!dst || dst->kind != JSN_IDENT) continue;
+                        {
+                            char kb[16];
+
+                            fmt_double((double)ci, kb, sizeof kb);
+                            env_set(env, dst->name, dst->name_len,
+                                    js_obj_get(k, kb));
+                        }
+                    }
+                }
+                r = eval_node(rt, env, n->children[0], ctrl);
+                if (rt->threw) return r;
+                if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+                if (*ctrl == CTRL_CTN) { *ctrl = CTRL_OK; continue; }
+                if (*ctrl == CTRL_RET) return r;
+            }
+        }
+        return r;
+    }
+    case JSN_FOR: {
+        jsval_t r = v_undef();
+        if (n->a) {
+            r = eval_node(rt, env, n->a, ctrl);
+            if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+            if (rt->threw) return r;
+        }
+        for (;;) {
+            if (n->b) {
+                jsval_t c = eval_node(rt, env, n->b, ctrl);
+                if (*ctrl || rt->threw) return c;
+                if (!v_truthy(c)) return r;
+            }
+            r = eval_node(rt, env, n->children[0], ctrl);
+            if (rt->threw) return r;
+            if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+            if (*ctrl == CTRL_CTN) { *ctrl = CTRL_OK; }
+            else if (*ctrl == CTRL_RET) return r;
+            if (n->c) {
+                r = eval_node(rt, env, n->c, ctrl);
+                if (*ctrl == CTRL_BRK) { *ctrl = CTRL_OK; return r; }
+                if (rt->threw) return r;
+            }
+        }
+    }
+    case JSN_BLOCK: {
+        jsval_t r = v_undef();
+        unsigned i;
+        for (i = 0; i < n->child_count; ++i) {
+            r = eval_node(rt, env, n->children[i], ctrl);
+            if (*ctrl || rt->threw) return r;   /* propagate */
+        }
+        return r;
+    }
+    case JSN_VAR: {
+        unsigned i;
+        for (i = 0; i < n->child_count; ++i) {
+            jsnode_t *d = n->children[i];
+            if (d->kind == JSN_ASSIGN) {
+                jsval_t v = eval_node(rt, env, d->b, ctrl);
+                if (*ctrl || rt->threw) return v;
+                if (d->a->kind == JSN_IDENT)
+                    env_set(env, d->a->name, d->a->name_len, v);
+            } else if (d->kind == JSN_IDENT) {
+                env_set(env, d->name, d->name_len, v_undef());
+            }
+        }
+        return v_undef();
+    }
+    case JSN_EMPTY:
+        return v_undef();
+    case JSN_EXPR_STMT: {
+        jsnode_t *e = n->b;
+        if (e && e->kind == JSN_FUNCTION && e->name && e->name_len) {
+            /* function declaration: bind the name to the closure */
+            jsval_t f = eval_node(rt, env, e, ctrl);
+            if (*ctrl || rt->threw) return f;
+            env_set(env, e->name, e->name_len, f);
+            return v_undef();
+        }
+        return eval_node(rt, env, n->b, ctrl);
+    }
+
+    case JSN_ROOT: {
+        jsval_t r = v_undef();
+        unsigned i;
+        for (i = 0; i < n->child_count; ++i) {
+            r = eval_node(rt, env, n->children[i], ctrl);
+            if (*ctrl || rt->threw) return r;
+        }
+        return r;
+    }
+    default:
+        return v_undef();
+    }
+}
+
+jsval_t js_eval(jsrt_t *rt, jsenv_t *env, jsnode_t *node, int *ctrl)
+{
+    return eval_node(rt, env, node, ctrl);
+}
+
+jsval_t js_regex_test_stub(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    return js_val_bool(0);
+}
+
+jsval_t js_regex_exec_stub(jsrt_t *rt, jsenv_t *c, jsval_t *t, jsobj_t *a, unsigned n)
+{
+    (void)rt; (void)c; (void)t; (void)a; (void)n;
+    return js_val_null();
+}
+
+double js_to_number(jsval_t v)
+{
+    return to_number(v);
+}
+
+void js_recv_reset(void)
+{
+    s_recv_top = 0xFF;
+}
+
+/* eval.c helpers re-exposed for dispatch.c */
+void js_obj_set_k(jsval_t obj, const char *key, unsigned klen, jsval_t v)
+{
+    set_member(obj, key, klen, v);
+}
+
+int js_strict_eq(jsval_t a, jsval_t b)
+{
+    return strict_eq(a, b);
+}
+
+/* Serialize any value to text. */
+void js_val_to_str(jsval_t v, char *out, unsigned cap)
+{
+    unsigned k = 0;
+    if (!cap) return;
+    switch (v.type) {
+    case JSV_NUM:  js_dtoa(v.num, out, cap); return;
+    case JSV_BOOL:
+        out[0] = v.boolean ? 't' : 'f';
+        out[1] = v.boolean ? 'r' : 'a';
+        out[2] = v.boolean ? 'u' : 'l';
+        out[3] = v.boolean ? 'e' : 's';
+        out[4] = v.boolean ? '\0' : 'e';
+        if (!v.boolean) out[5] = '\0';
+        return;
+    case JSV_STR: {
+        if (v.str_len >= cap) v.str_len = cap - 1u;
+        for (unsigned i = 0; i < v.str_len; ++i) out[i] = v.str[i];
+        out[v.str_len] = '\0';
+        return;
+    }
+    case JSV_NULL: {
+        const char *s = "null";
+        while (*s) out[k++] = *s++;
+        out[k] = '\0';
+        return;
+    }
+    case JSV_UNDEF: {
+        const char *s = "undefined";
+        while (*s && k + 1u < cap) out[k++] = *s++;
+        out[k] = '\0';
+        return;
+    }
+    case JSV_OBJ: {
+        const char *s = "[object Object]";
+        while (*s && k + 1u < cap) out[k++] = *s++;
+        out[k] = '\0';
+        return;
+    }
+    case JSV_EL: {
+        const char *s = "[object HTMLElement]";
+        while (*s && k + 1u < cap) out[k++] = *s++;
+        out[k] = '\0';
+        return;
+    }
+    default:
+        out[0] = '\0';
+        return;
+    }
+}
+
+/* --- public call helpers (for the job queue and native methods) ---------- */
+jsval_t js_call_fn(jsrt_t *rt, jsval_t fn, jsval_t thisv, const jsval_t *argv,
+                   unsigned argc)
+{
+    jsobj_t args;
+    unsigned i;
+
+    args.count = 0;
+    for (i = 0; i < argc && i < JS_OBJ_KEYS; ++i) {
+        args.vals[i] = argv[i];
+        ++args.count;
+    }
+    if (fn.type != JSV_FN && fn.type != JSV_NATIVE) return v_undef();
+    return call_function(rt, fn, thisv, &args, args.count);
+}
+
+jsval_t js_call0(jsrt_t *rt, jsval_t fn)
+{
+    return js_call_fn(rt, fn, v_undef(), 0, 0u);
+}
+
+jsval_t js_call1(jsrt_t *rt, jsval_t fn, jsval_t a0)
+{
+    return js_call_fn(rt, fn, v_undef(), &a0, 1u);
+}
+
+/* РџРѕРёСЃРє Р·РЅР°С‡РµРЅРёСЏ РїРѕ РёРјРµРЅРё (РґР»СЏ С…РѕСЃС‚Р°: С‡С‚РµРЅРёРµ __result РїРѕСЃР»Рµ РѕС‡РµСЂРµРґРё). */
+jsval_t js_env_get_named(jsenv_t *env, const char *name, unsigned len)
+{
+    jsenv_t *e = env;
+
+    while (e) {
+        unsigned i;
+
+        for (i = 0; i < e->count; ++i) {
+            if (e->nlen[i] == len && e->names[i]) {
+                unsigned k = 0;
+
+                while (k < len && e->names[i][k] == name[k]) ++k;
+                if (k == len) return e->slots[i];
+            }
+        }
+        e = e->parent;
+    }
+    return v_undef();
+}
+
+void js_env_set_named(jsenv_t *env, const char *name, unsigned len, jsval_t v)
+{
+    env_set(env, name, len, v);
+}

@@ -1,0 +1,151 @@
+/* apps/js/eval.h - tree-walking interpreter for the ByteOS JS engine.
+ *
+ * A small, value-tagged interpreter over the parser's flat AST. The design
+ * (lexer -> parser -> tree-walking evaluator with lexical environments) is
+ * the classic ECMA engine shape, written here from the spec, not copied.
+ *
+ * The evaluator is allocation-light: numbers are C doubles, string results
+ * are carved from a fixed internal arena (no malloc), objects are fixed
+ * open-address tables taken from a static arena, and call frames live in a
+ * static pool (NOT on the C stack: a Ring 3 task has only a 16 KiB stack).
+ */
+#ifndef JS_EVAL_H
+#define JS_EVAL_H
+
+#include "parser.h"
+#include "js_types.h"
+
+enum { JSV_UNDEF=0, JSV_NULL=1, JSV_NUM=2, JSV_STR=3, JSV_BOOL=4,
+       JSV_OBJ=5, JSV_FN=6, JSV_NATIVE=7, JSV_EL=8 };
+
+struct jsobj;
+struct jsenv;
+struct jsrt;
+struct jsval;
+
+/* Native function signature (uses struct tags to avoid ordering of the
+ * mutually-recursive jsval_t <-> jsnative_t types). */
+typedef struct jsval (*jsnative_t)(struct jsrt *rt, struct jsenv *callee,
+                                   struct jsval *thisv, struct jsobj *args,
+                                   unsigned argc);
+
+typedef struct jsval {
+    int type;
+    double num;            /* JSV_NUM; JSV_EL: registry slot index */
+    const char *str;       /* JSV_STR (arena or source slice) */
+    unsigned str_len;
+    struct jsobj *obj;     /* JSV_OBJ */
+    struct {               /* JSV_FN */
+        jsnode_t *node;
+        struct jsenv *closure;
+    } fn;
+    jsnative_t native;     /* JSV_NATIVE */
+    int boolean;           /* JSV_BOOL */
+} jsval_t;
+
+/* --- Objects (fixed small open-address table) ---------------------------- */
+#define JS_OBJ_KEYS 40
+typedef struct jsobj {
+    const char *keys[JS_OBJ_KEYS];
+    unsigned    keylens[JS_OBJ_KEYS];
+    jsval_t     vals[JS_OBJ_KEYS];   /* by value, not pointers */
+    unsigned    count;
+    unsigned    is_arr;              /* РѕС‚РјРµС‚РєР° "СЌС‚Рѕ РјР°СЃСЃРёРІ" РґР»СЏ Array.isArray */
+    unsigned    is_map;              /* 1=Map, 2=Set (данные в ключах) */
+} jsobj_t;
+
+/* Р“Р»РѕР±Р°Р»СЊРЅС‹Р№ СЃРєРѕСѓРї СЂР°РЅСЊС€Рµ РІРјРµС‰Р°Р» 40 РёРјС‘РЅ: Р±Р°РЅРґР»С‹ РІСЂРѕРґРµ React/Router РѕР±СЉСЏРІР»СЏСЋС‚
+   Р±РѕР»СЊС€Рµ, Рё РЅРѕРІС‹Рµ РїРµСЂРµРјРµРЅРЅС‹Рµ РјРѕР»С‡Р° С‚РµСЂСЏР»РёСЃСЊ (undefined). */
+#define JS_ENV_SLOTS 384
+typedef struct jsenv {
+    struct jsenv *parent;
+    const char *names[JS_ENV_SLOTS];
+    unsigned   nlen[JS_ENV_SLOTS];
+    jsval_t   slots[JS_ENV_SLOTS];
+    unsigned   count;
+} jsenv_t;
+
+/* Maximum call depth = size of the static frame pools below. */
+/* React РЅС‹СЂСЏРµС‚ РіР»СѓР±Р¶Рµ РґРІСѓС… РґРµСЃСЏС‚РєРѕРІ РІР»РѕР¶РµРЅРЅС‹С… РІС‹Р·РѕРІРѕРІ */
+#define JS_MAX_CALL_DEPTH 64
+
+/* Hard cap on nested eval_node() C recursion. eval_node frames live on the
+ * engine's private stack (see dispatch.c); the cap makes any input - even
+ * machine-generated 1000-deep ASTs - fail with a catchable RangeError
+ * instead of overflowing the stack and killing the browser. */
+#define JS_EVAL_MAX_DEPTH 128
+
+typedef struct jsrt {
+    unsigned call_depth;
+    unsigned long ops;         /* executed node count (budget guard) */
+    int eval_depth;            /* nested eval_node recursion guard */
+    jsval_t  throw_val;        /* value of the in-flight exception */
+    int      threw;            /* 1 while an exception propagates */
+} jsrt_t;
+
+/* Per-script operation budget: a page script that runs away (for(;;) on
+ * undefined data, while(true)) is aborted with an exception instead of
+ * freezing the browser's single-threaded UI. */
+#define JS_OPS_LIMIT 30000000u
+
+/* Evaluate `node` in `env`. Returns the result value (and in *ctrl_out the
+ * control-flow flag: 0 normal, 1 return, 2 break, 3 continue; exceptions
+ * travel in rt->threw/rt->throw_val). */
+jsval_t js_eval(jsrt_t *rt, jsenv_t *env, jsnode_t *node, int *ctrl_out);
+/* Р“Р»РѕР±Р°Р»СЊРЅС‹Р№ РѕР±СЉРµРєС‚ (window): Р·Р°РїРёСЃСЊ СЃРІРѕР№СЃС‚РІР° РЅР° РЅС‘Рј СЃРѕР·РґР°С‘С‚ Рё РіР»РѕР±Р°Р»СЊРЅСѓСЋ
+ * РїРµСЂРµРјРµРЅРЅСѓСЋ вЂ” С‚Р°Рє СЂР°Р±РѕС‚Р°СЋС‚ UMD-Р±Р°РЅРґР»С‹ (`global.React = {}`). */
+void js_set_global_object(jsval_t v);
+/* Р“СЂР°РЅРёС†С‹ РїСѓР»Р° AST: Р·Р°С‰РёС‚Р° РѕС‚ СЂР°Р·С‹РјРµРЅРѕРІР°РЅРЅРѕРіРѕ СѓРєР°Р·Р°С‚РµР»СЏ РЅР° СѓР·РµР» РІРјРµСЃС‚Рѕ #PF. */
+void js_ast_set_range(const void *base, unsigned size);
+jsval_t js_call_fn(jsrt_t *rt, jsval_t fn, jsval_t thisv, const jsval_t *argv,
+                   unsigned argc);
+jsval_t js_call0(jsrt_t *rt, jsval_t fn);
+jsval_t js_env_get_named(jsenv_t *env, const char *name, unsigned len);
+void js_env_set_named(jsenv_t *env, const char *name, unsigned len, jsval_t v);
+jsval_t js_call1(jsrt_t *rt, jsval_t fn, jsval_t a0);
+
+/* Create an empty global environment (also installs the standard globals). */
+jsenv_t *js_env_new(jsrt_t *rt);
+
+/* Host helpers: plant a string/number in the global scope before running JS.
+ * Name and value are copied into the engine arena (stable across runs). */
+void js_env_set_str(jsenv_t *env, const char *name, const char *value);
+void js_env_set_num(jsenv_t *env, const char *name, double value);
+
+/* DOM/object bridge helpers used by dispatch.c to expose host objects. */
+jsval_t js_obj_new(void);
+void    js_obj_mark_array(jsval_t v);
+int     js_obj_is_array(jsval_t v);                       /* empty object value */
+jsval_t js_func_native(jsnative_t fn);          /* wrap a C fn as JS value */
+void    js_obj_set(jsval_t obj, const char *key, jsval_t v);
+jsval_t js_obj_get(jsval_t obj, const char *key);
+void    js_env_set_obj(jsenv_t *env, const char *name, jsval_t v);
+void    js_env_reset(jsenv_t *env);             /* clear all bindings */
+void    js_arena_reset(void);                   /* reset string + obj arenas */
+
+/* Value helpers shared with dispatch.c. */
+jsval_t js_val_str(const char *s, unsigned len);   /* copies into arena */
+jsval_t js_val_num(double d);
+jsval_t js_val_undef(void);
+jsval_t js_val_null(void);
+jsval_t js_val_bool(int b);
+unsigned js_str_len_of(jsval_t v);                 /* length of str slice */
+const char *js_str_ptr_of(jsval_t v);              /* ptr of str slice */
+int js_str_to_num(jsval_t v, double *out);         /* parseFloat-ish */
+/* Serialize any value to text (numbers, strings, bools, objects). */
+void js_val_to_str(jsval_t v, char *out, unsigned cap);
+/* Double formatting (dtoa subset) shared with dispatch. */
+void js_dtoa(double d, char *out, unsigned cap);
+/* key/len based member set + strict equality, used by dispatch.c */
+void js_obj_set_k(jsval_t obj, const char *key, unsigned klen, jsval_t v);
+int  js_strict_eq(jsval_t a, jsval_t b);
+/* numeric coercion + method-receiver stack reset, used by dispatch.c */
+double js_to_number(jsval_t v);
+void   js_recv_reset(void);
+/* stub RegExp natives (regex bodies are parsed but not executed) */
+jsval_t js_regex_test_stub(struct jsrt *rt, struct jsenv *c, struct jsval *t,
+                           struct jsobj *a, unsigned n);
+jsval_t js_regex_exec_stub(struct jsrt *rt, struct jsenv *c, struct jsval *t,
+                           struct jsobj *a, unsigned n);
+
+#endif /* JS_EVAL_H */

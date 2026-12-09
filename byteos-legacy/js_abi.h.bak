@@ -1,0 +1,70 @@
+/* apps/js/js_abi.h - ByteOS JS engine (js.plib) ABI.
+ *
+ * js.plib is a position-independent module loaded by applications (browser)
+ * from A:/system/js.plib, packaged exactly like net.plib/media.plib: 64-byte
+ * header, FNV-1a hash, export table at payload offset 0. The module owns the
+ * whole JS runtime (lexer/parser/interpreter) plus a minimal DOM binding.
+ *
+ * Unlike net.plib the module has internal mutable state (the global
+ * environment, the runtime context, a DOM object table), and .bss is NOT
+ * mapped by the loader (only the payload's loaded bytes are paged). Every
+ * static must therefore carry a non-zero initializer so it lands in .data.
+ *
+ * All exported pointers are relative offsets into the payload, not absolute
+ * addresses; the caller does `payload + exports->fn`.
+ *
+ * This header is standalone (no ulib.h) because it is also compiled into the
+ * module itself.
+ */
+#ifndef BYTEOS_JS_ABI_H
+#define BYTEOS_JS_ABI_H
+
+#include "../../include/byte.h"
+
+#define JS_PLIB_HEADER_SIZE 64u
+#define JS_PLIB_ABI_VERSION 2u
+#define JS_PLIB_MAX_SIZE   (1024u * 1024u)
+#define JS_PLIB_MAGIC0 'J'
+#define JS_PLIB_MAGIC1 'S'
+#define JS_PLIB_MAGIC2 'P'
+#define JS_PLIB_MAGIC3 'L'
+#define JS_PLIB_MAGIC4 'B'
+
+/* Run one script string (NUL-terminated, at most `len` chars) against the
+ * engine's global environment. Returns 0 on success, -1 on parse error,
+ * -2 on runtime/out-of-memory. `out` receives the value of the last
+ * expression statement serialized as text (caller-owned buffer). */
+typedef int (*js_run_fn)(const char *src, unsigned len, char *out, unsigned out_cap);
+
+/* Set a global host variable to a string/number value before running code. */
+typedef int (*js_set_global_str_fn)(const char *name, const char *value);
+typedef int (*js_set_global_num_fn)(const char *name, double value);
+
+/* Bind a native callback so JS can invoke `hostFn(name, args, argc)`. */
+typedef void (*js_bind_host_fn)(void *ctx, const char *name);
+
+/* --- ABI v2: DOM registry feeding (browser side, resolved by name) ------
+ *   void js_dom_reset_impl(void);
+ *   int  js_dom_add_el_impl(const char *id, const char *tag,
+ *                           const char *name, const char *value,
+ *                           const char *text, const char *href,
+ *                           const char *title);
+ *   int  js_dom_get_str_impl(const char *id, const char *prop,
+ *                            char *out, unsigned cap);
+ *   int  js_dom_set_str_impl(const char *id, const char *prop, const char *v);
+ *   void js_dom_set_doc_impl(const char *prop, const char *val);
+ *   int  js_dom_get_doc_impl(const char *prop, char *out, unsigned cap);
+ *   int  js_dom_take_written_impl(char *out, unsigned cap);
+ *   void js_dom_finalize_impl(void);
+ */
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t run;               /* js_run_fn */
+    uint64_t set_global_str;    /* js_set_global_str_fn */
+    uint64_t set_global_num;    /* js_set_global_num_fn */
+    uint64_t bind_host;         /* js_bind_host_fn */
+} js_plib_exports_t;
+
+#endif /* BYTEOS_JS_ABI_H */

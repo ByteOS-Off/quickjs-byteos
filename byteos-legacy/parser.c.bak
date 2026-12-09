@@ -1,0 +1,2087 @@
+/* apps/js/parser.c - recursive-descent parser using precedence climbing
+ * (Pratt-style), written from the ECMA-262 grammar and not copied.
+ *
+ * The pool is a bump allocator: every node/children array is carved from the
+ * caller's region. This keeps the parser malloc-free and trivially safe to
+ * embed in js.plib (no .bss, no heap).
+ */
+#include "parser.h"
+#include "js_types.h"
+
+#define PTR_MAX(a,b) ((a)>(b)?(a):(b))
+
+/* --- pool ---------------------------------------------------------------- */
+static void *p_new(jsparser_t *ps, unsigned size)
+{
+    size = (size + 7u) & ~7u;               /* align to 8 bytes */
+    if (ps->pool_used + size > ps->pool_size) { ps->err = "parser pool overflow"; return NULL; }
+    void *p = ps->pool + ps->pool_used;
+    ps->pool_used += size;
+    memset(p, 0, size);
+    return p;
+}
+
+/* Sink node: when the pool runs out, parse sites that never check node_new()
+ * would write through NULL. Handing them a single shared zeroed node keeps
+ * the parser crash-free; the error flag makes the whole program fail
+ * gracefully and the engine skips the script. */
+static jsnode_t s_node_sink;
+
+static jsnode_t *node_new(jsparser_t *ps, int kind)
+{
+    jsnode_t *n = (jsnode_t *)p_new(ps, sizeof(jsnode_t));
+    if (!n) {
+        if (!ps->err) ps->err = "parser pool overflow";
+        return &s_node_sink;
+    }
+    n->kind = kind;
+    return n;
+}
+
+static int node_add_child(jsparser_t *ps, jsnode_t *n, jsnode_t *c)
+{
+    if (n->child_count == n->child_cap) {
+        unsigned newcap = n->child_cap ? n->child_cap * 2u : 4u;
+        jsnode_t **nc = (jsnode_t **)p_new(ps, newcap * sizeof(jsnode_t *));
+        if (!nc) return -1;
+        unsigned i;
+        for (i = 0; i < n->child_count; ++i) nc[i] = n->children[i];
+        n->children = nc;
+        n->child_cap = newcap;
+    }
+    n->children[n->child_count++] = c;
+    return 0;
+}
+
+/* --- token stream --------------------------------------------------------- */
+static int next(jsparser_t *ps)
+{
+    int r = jslex_next(&ps->lx, &ps->tok);
+    if (r < 0) { ps->err = ps->lx.err; return -1; }
+    ps->have_tok = (r == 1);
+    return 0;
+}
+
+static int peek(jsparser_t *ps)      /* return 1 if a token is ready */
+{
+    if (!ps->have_tok) if (next(ps) < 0) return -1;
+    return ps->have_tok;
+}
+
+static int peek_is(jsparser_t *ps, int type, int code)
+{
+    if (peek(ps) <= 0) return 0;
+    return ps->tok.type == type && (code < 0 || ps->tok.code == code);
+}
+
+/* Classic lexer heuristic: a '/' after a value/paren closes a division,
+ * everywhere else it opens a regex literal. */
+static int tok_regex_allowed(const jstok_t *t)
+{
+    switch (t->type) {
+    case JS_TOK_NUMBER:
+    case JS_TOK_IDENT:
+        return 0;
+    case JS_TOK_STRING:
+        return 0;                       /* after a string/regex: division */
+    case JS_TOK_KEYWORD:
+        switch (t->code) {
+        case JS_KW_THIS: case JS_KW_TRUE: case JS_KW_FALSE:
+        case JS_KW_NULL:
+            return 0;
+        default:
+            return 1;
+        }
+    case JS_TOK_PUNCT:
+        switch (t->code) {
+        case JS_PUNC_RPAREN: case JS_PUNC_RBRACK:
+        case JS_PUNC_INC: case JS_PUNC_DEC:
+            return 0;
+        default:
+            return 1;
+        }
+    default:
+        return 1;
+    }
+}
+
+static void advance(jsparser_t *ps)
+{
+    if (ps->have_tok) {
+        ps->prev_line = ps->tok.line;
+        ps->lx.regex_ok = tok_regex_allowed(&ps->tok);
+    }
+    ps->have_tok = 0;
+}
+
+/* Automatic semicolon insertion (minimal ECMA-262 7.9 rules): a statement
+ * ends without ';' when the next token sits on a new line, or when it is
+ * '}' / EOF. Returns 1 when a virtual semicolon may be inserted. */
+static int asi_ok(jsparser_t *ps)
+{
+    if (!ps->have_tok) return 1;                       /* EOF */
+    if (ps->tok.type == JS_TOK_PUNCT &&
+        (ps->tok.code == JS_PUNC_RCURLY)) return 1;
+    if (ps->tok.line > ps->prev_line) return 1;        /* newline break */
+    return 0;
+}
+
+/* --- forward decls -------------------------------------------------------- */
+static jsnode_t *parse_expression(jsparser_t *ps, int min_prec);
+static jsnode_t *parse_expression_impl(jsparser_t *ps, int min_prec);
+static jsnode_t *parse_statement(jsparser_t *ps);
+
+static int prec_of_punc(int code)
+{
+    switch (code) {
+    case JS_PUNC_ASSIGN:
+    case JS_PUNC_PLUSEQ: case JS_PUNC_MINUSEQ: case JS_PUNC_STAREQ:
+    case JS_PUNC_SLASHEQ: case JS_PUNC_MODEQ: case JS_PUNC_AMP_EQ:
+    case JS_PUNC_PIPE_EQ: case JS_PUNC_CARET_EQ:
+    case JS_PUNC_SHL_EQ: case JS_PUNC_SHR_EQ: case JS_PUNC_USHR_EQ:
+    case JS_PUNC_NULLISH_EQ: case JS_PUNC_OR_EQ: case JS_PUNC_AND_EQ:
+    case JS_PUNC_POW_EQ:
+        return 2;                              /* assignment, right-assoc */
+    case JS_PUNC_NULLISH: return 3;            /* x ?? y */
+    case JS_PUNC_OROR: return 3;
+    case JS_PUNC_ANDAND: return 4;
+    case JS_PUNC_PIPE: return 5;
+    case JS_PUNC_CARET: return 6;
+    case JS_PUNC_AMP: return 7;
+    case JS_PUNC_EQ: case JS_PUNC_NE: case JS_PUNC_STREQ: case JS_PUNC_STRNE:
+        return 8;
+    case JS_PUNC_LT: case JS_PUNC_GT: case JS_PUNC_LE: case JS_PUNC_GE:
+        return 9;
+    case JS_PUNC_SHL: case JS_PUNC_SHR: case JS_PUNC_USHR: return 10;
+    case JS_PUNC_PLUS: case JS_PUNC_MINUS: return 11;
+    case JS_PUNC_STAR: case JS_PUNC_SLASH: case JS_PUNC_MOD: return 12;
+    case JS_PUNC_POW: return 13;               /* right-assoc, tighter than * */
+    default: return 0;
+    }
+}
+
+/* Map a compound-assignment punctuator to its binary operator. */
+static int compound_to_binary(int code)
+{
+    switch (code) {
+    case JS_PUNC_POW_EQ:   return JS_PUNC_POW;
+    case JS_PUNC_PLUSEQ:   return JS_PUNC_PLUS;
+    case JS_PUNC_MINUSEQ:  return JS_PUNC_MINUS;
+    case JS_PUNC_STAREQ:   return JS_PUNC_STAR;
+    case JS_PUNC_SLASHEQ:  return JS_PUNC_SLASH;
+    case JS_PUNC_MODEQ:    return JS_PUNC_MOD;
+    case JS_PUNC_AMP_EQ:   return JS_PUNC_AMP;
+    case JS_PUNC_PIPE_EQ:  return JS_PUNC_PIPE;
+    case JS_PUNC_CARET_EQ: return JS_PUNC_CARET;
+    case JS_PUNC_SHL_EQ:   return JS_PUNC_SHL;
+    case JS_PUNC_SHR_EQ:   return JS_PUNC_SHR;
+    case JS_PUNC_USHR_EQ:  return JS_PUNC_USHR;
+    default:               return code;
+    }
+}
+
+/* Р¤СѓРЅРєС†РёСЏ-СЃС‚СЂРµР»РєР°: С‚РµР»Рѕ Р±Р»РѕРєРѕРј РёР»Рё РІС‹СЂР°Р¶РµРЅРёРµРј. РЈР·РµР» С‚РѕРіРѕ Р¶Рµ РІРёРґР°, С‡С‚Рѕ
+ * Рё С„СѓРЅРєС†РёСЏ-РІС‹СЂР°Р¶РµРЅРёРµ, РїРѕСЌС‚РѕРјСѓ РІС‹Р·РѕРІ Рё Р·Р°РјС‹РєР°РЅРёСЏ СЂР°Р±РѕС‚Р°СЋС‚ Р±РµР· РѕСЃРѕР±С‹С…
+ * РІРµС‚РѕРє РІ РІС‹С‡РёСЃР»РёС‚РµР»Рµ. op = 1 вЂ” РјРµС‚РєР° "Р·РґРµСЃСЊ this Р»РµРєСЃРёС‡РµСЃРєРёР№". */
+static jsnode_t *parse_primary(jsparser_t *ps);
+
+/* РЎРіРµРЅРµСЂРёСЂРѕРІР°РЅРЅРѕРµ РёРјСЏ РІ РїСѓР»Рµ СЂР°Р·Р±РѕСЂР° (РґР»СЏ temp-РїР°СЂР°РјРµС‚СЂРѕРІ РґРµСЃС‚СЂСѓРєС‚СѓСЂРёР·Р°С†РёРё) */
+static const char *pool_name(jsparser_t *ps, const char *prefix, unsigned n)
+{
+    char *p = (char *)p_new(ps, 24u);
+    unsigned k = 0;
+
+    if (!p) return "";
+    while (prefix[k] && k < 12u) { p[k] = prefix[k]; ++k; }
+    if (n >= 10u) p[k++] = (char)('0' + (n / 10u) % 10u);
+    p[k++] = (char)('0' + n % 10u);
+    p[k] = '\0';
+    return p;
+}
+
+/* Р Р°Р·РІРѕСЂР°С‡РёРІР°РµС‚ РїР°С‚С‚РµСЂРЅ СѓР·Р»Р° РёРЅРёС†РёР°Р»РёР·Р°С†РёРё РІ РЅР°Р±РѕСЂ РїСЂРёСЃРІР°РёРІР°РЅРёР№:
+ * var {a, b = 2} = o  ->  a = o.a;  b = (o.b ?? 2);  СѓР·Р»С‹ РґРѕР±Р°РІР»СЏСЋС‚СЃСЏ РІ into. */
+static int destr_expand(jsparser_t *ps, jsnode_t *into, jsnode_t *pat,
+                        jsnode_t *init)
+{
+    if (pat->lit_kind == JSL_OBJ) {
+        unsigned k2;
+
+        for (k2 = 0; k2 + 1u < pat->child_count; k2 += 2u) {
+            jsnode_t *key = pat->children[k2];
+            jsnode_t *dst = pat->children[k2 + 1u];
+            jsnode_t *target, *def = 0, *mem, *asg, *pn;
+
+            if (!dst) continue;
+            if (key->kind != JSN_LITERAL && key->op == JS_OP_SPREAD) {
+                /* РѕР±СЉРµРєС‚РЅС‹Р№ rest: {a, ...n} = o  ->  n = o */
+                if (key->kind != JSN_IDENT) continue;
+                {
+                    jsnode_t *asg = node_new(ps, JSN_ASSIGN);
+
+                    asg->a = key;
+                    asg->b = init;
+                    asg->op = JS_PUNC_ASSIGN;
+                    if (node_add_child(ps, into, asg) < 0) return -1;
+                }
+                continue;
+            }
+            target = dst;
+            if (dst->kind == JSN_ASSIGN) { target = dst->a; def = dst->b; }
+            if (!target || target->kind != JSN_IDENT) continue;
+            mem = node_new(ps, JSN_MEMBER);
+            mem->a = init;
+            mem->is_index = 0;
+            if (key->kind == JSN_LITERAL && key->lit_kind == JSL_NUM) {
+                pn = node_new(ps, JSN_LITERAL);
+                pn->lit_kind = JSL_NUM;
+                pn->num = key->num;
+                mem->b = pn;
+                mem->is_index = 1;
+            } else if (key->kind == JSN_LITERAL) {
+                pn = node_new(ps, JSN_IDENT);
+                pn->name = key->str;
+                pn->name_len = key->str_len;
+                mem->b = pn;
+            } else {
+                /* РІС‹С‡РёСЃР»СЏРµРјС‹Р№ РєР»СЋС‡ РІ РїР°С‚С‚РµСЂРЅРµ: {[k]: v} */
+                mem->b = key;
+                mem->is_index = 1;
+            }
+            if (def) {
+                jsnode_t *nn = node_new(ps, JSN_BIN);
+
+                nn->op = JS_PUNC_NULLISH;
+                nn->a = mem;
+                nn->b = def;
+                mem = nn;
+            }
+            asg = node_new(ps, JSN_ASSIGN);
+            asg->a = target;
+            asg->b = mem;
+            asg->op = JS_PUNC_ASSIGN;
+            if (node_add_child(ps, into, asg) < 0) return -1;
+        }
+        return 0;
+    }
+    if (pat->lit_kind == JSL_ARR) {
+        unsigned k2;
+
+        for (k2 = 0; k2 < pat->child_count; ++k2) {
+            jsnode_t *dst = pat->children[k2];
+            jsnode_t *target, *def = 0, *mem, *asg, *idx;
+
+            if (!dst) continue;
+            target = dst;
+            if (dst->kind == JSN_ASSIGN) { target = dst->a; def = dst->b; }
+            if (!target || target->kind != JSN_IDENT) continue;
+            if (dst->op == JS_OP_SPREAD) {
+                /* РјР°СЃСЃРёРІРЅС‹Р№ rest: [a, ...n] = arr -> n = __arraySlice(arr, k) */
+                jsnode_t *call = node_new(ps, JSN_CALL);
+                jsnode_t *cal = node_new(ps, JSN_IDENT);
+                jsnode_t *from = node_new(ps, JSN_LITERAL);
+                jsnode_t *asg = node_new(ps, JSN_ASSIGN);
+
+                cal->name = "__arraySlice";
+                cal->name_len = 12;
+                call->a = cal;
+                from->lit_kind = JSL_NUM;
+                from->num = (double)k2;
+                if (node_add_child(ps, call, init) < 0) return -1;
+                if (node_add_child(ps, call, from) < 0) return -1;
+                asg->a = target;
+                asg->b = call;
+                asg->op = JS_PUNC_ASSIGN;
+                if (node_add_child(ps, into, asg) < 0) return -1;
+                break;
+            }
+            mem = node_new(ps, JSN_MEMBER);
+            idx = node_new(ps, JSN_LITERAL);
+            idx->lit_kind = JSL_NUM;
+            idx->num = (double)k2;
+            mem->a = init;
+            mem->b = idx;
+            mem->is_index = 1;
+            if (def) {
+                jsnode_t *nn = node_new(ps, JSN_BIN);
+
+                nn->op = JS_PUNC_NULLISH;
+                nn->a = mem;
+                nn->b = def;
+                mem = nn;
+            }
+            asg = node_new(ps, JSN_ASSIGN);
+            asg->a = target;
+            asg->b = mem;
+            asg->op = JS_PUNC_ASSIGN;
+            if (node_add_child(ps, into, asg) < 0) return -1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* РЎРїРёСЃРѕРє РїР°СЂР°РјРµС‚СЂРѕРІ: РёРјРµРЅР°, destructuring-РїР°С‚С‚РµСЂРЅС‹ (С‡РµСЂРµР· temp), ...rest, defaults.
+ * Р”Р»СЏ РїР°С‚С‚РµСЂРЅРѕРІ РїСЂРёСЃРІР°РёРІР°РЅРёСЏ РєР»Р°РґСѓС‚СЃСЏ РІ prelude (С„С‘СЂРЅРµС‚ РєР°Рє JSN_BLOCK). */
+static int parse_param_list(jsparser_t *ps, jsnode_t **params, unsigned *np,
+                            jsnode_t *prelude)
+{
+    unsigned t = 0;
+
+    while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+        int rest = 0;
+        jsnode_t *p;
+
+        if (peek(ps) <= 0) { ps->err = "unterminated params"; return 0; }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS)) { advance(ps); rest = 1; next(ps); }
+        if (ps->tok.type == JS_TOK_IDENT) {
+            p = node_new(ps, JSN_IDENT);
+            p->name = ps->tok.text;
+            p->name_len = ps->tok.len;
+            advance(ps);
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                jsnode_t *def;
+
+                advance(ps);
+                def = parse_expression(ps, 2);
+                if (!def) return 0;
+                p->b = def;                 /* Р·РЅР°С‡РµРЅРёРµ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ */
+            }
+        } else if (ps->tok.type == JS_TOK_PUNCT &&
+                   (ps->tok.code == JS_PUNC_LCURLY ||
+                    ps->tok.code == JS_PUNC_LBRACK)) {
+            jsnode_t *pat = parse_primary(ps);
+            jsnode_t *tmp, *init;
+            const char *nm;
+
+            if (!pat) return 0;
+            nm = pool_name(ps, "__p", t++);
+            p = node_new(ps, JSN_IDENT);
+            p->name = nm;
+            p->name_len = (unsigned)strlen(nm);
+            tmp = node_new(ps, JSN_IDENT);
+            tmp->name = nm;
+            tmp->name_len = p->name_len;
+            init = tmp;
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                /* ({a, b} = {}) => …: Сѓ РІСЃРµРіРѕ РїР°С‚С‚РµСЂРЅР° РµСЃС‚СЊ Р·РЅР°С‡РµРЅРёРµ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ */
+                jsnode_t *def;
+
+                advance(ps);
+                def = parse_expression(ps, 2);
+                if (!def) return 0;
+                {
+                    jsnode_t *nn = node_new(ps, JSN_BIN);
+
+                    nn->op = JS_PUNC_NULLISH;
+                    nn->a = tmp;
+                    nn->b = def;
+                    init = nn;
+                }
+            }
+            if (destr_expand(ps, prelude, pat, init) < 0) return 0;
+        } else {
+            ps->err = "bad parameter";
+            return 0;
+        }
+        if (rest) p->op = JS_OP_SPREAD;
+        if (*np < 16u) params[(*np)++] = p;
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+        else break;
+    }
+    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+        ps->err = "expected ) in params";
+        return 0;
+    }
+    advance(ps);
+    return 1;
+}
+
+static jsnode_t *make_arrow_ex(jsparser_t *ps, jsnode_t **params, unsigned np,
+                               jsnode_t *prelude)
+{
+    jsnode_t *fn = node_new(ps, JSN_FUNCTION);
+    unsigned i;
+
+    if (!fn) return NULL;
+    fn->op = 1;
+    for (i = 0; i < np; ++i) {
+        if (node_add_child(ps, fn, params[i]) < 0) return NULL;
+    }
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+        jsnode_t *body;
+
+        advance(ps);
+        body = node_new(ps, JSN_BLOCK);
+        while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+            jsnode_t *st;
+
+            if (peek(ps) <= 0) { ps->err = "unterminated arrow body"; return NULL; }
+            st = parse_statement(ps);
+            if (!st) return NULL;
+            if (node_add_child(ps, body, st) < 0) return NULL;
+        }
+        advance(ps);
+        fn->b = body;
+    } else {
+        jsnode_t *e = parse_expression(ps, 1);
+        jsnode_t *body = node_new(ps, JSN_BLOCK);
+        jsnode_t *ret = node_new(ps, JSN_RETURN);
+
+        if (!e) return NULL;
+        ret->a = e;
+        if (node_add_child(ps, body, ret) < 0) return NULL;
+        fn->b = body;
+    }
+    if (prelude && prelude->child_count) {
+        jsnode_t *nb = node_new(ps, JSN_BLOCK);
+
+        for (i = 0; i < prelude->child_count; ++i)
+            if (node_add_child(ps, nb, prelude->children[i]) < 0) return NULL;
+        if (fn->b)
+            for (i = 0; i < fn->b->child_count; ++i)
+                if (node_add_child(ps, nb, fn->b->children[i]) < 0) return NULL;
+        fn->b = nb;
+    }
+    return fn;
+}
+
+/* РћР±С‹С‡РЅР°СЏ РІРµСЂСЃРёСЏ Р±РµР· РїСЂРµР°РјР±СѓР»С‹: РєР°Р»Р»РµСЂС‹ Р±РµР· РґРµСЃС‚СЂСѓРєС‚СѓСЂРёР·Р°С†РёРё РІ РїР°СЂР°РјРµС‚СЂР°С…. */
+static jsnode_t *make_arrow(jsparser_t *ps, jsnode_t **params, unsigned np)
+{
+    return make_arrow_ex(ps, params, np, 0);
+}
+
+/* --- С€Р°Р±Р»РѕРЅРЅС‹Рµ СЃС‚СЂРѕРєРё ------------------------------------------------ */
+static jsnode_t *lit_string(jsparser_t *ps, const char *s, unsigned len)
+{
+    jsnode_t *n = node_new(ps, JSN_LITERAL);
+
+    n->lit_kind = JSL_STR;
+    n->str = s;
+    n->str_len = len;
+    return n;
+}
+
+static jsnode_t *join_concat(jsparser_t *ps, jsnode_t *a, jsnode_t *b)
+{
+    jsnode_t *n;
+
+    if (!a) return b;
+    if (!b) return a;
+    n = node_new(ps, JSN_BIN);
+    n->op = JS_PUNC_PLUS;
+    n->a = a;
+    n->b = b;
+    return n;
+}
+
+/* Р Р°Р·РѕР±СЂР°С‚СЊ РІС‹СЂР°Р¶РµРЅРёРµ РёР· РїРѕРґСЃС‚Р°РЅРѕРІРєРё ${...} РЅР° РѕС‚РґРµР»СЊРЅРѕРј СЃР»Р°Р№СЃРµ, РЅРµ СЂРѕРЅСЏСЏ
+ * РѕСЃРЅРѕРІРЅРѕР№ РїРѕС‚РѕРє С‚РѕРєРµРЅРѕРІ. */
+static jsnode_t *parse_sub_expr(jsparser_t *ps, const char *src, unsigned len)
+{
+    jslex_t save_lx = ps->lx;
+    jstok_t save_tok = ps->tok;
+    int save_have = ps->have_tok;
+    unsigned save_prev = ps->prev_line;
+    jsnode_t *e;
+
+    jslex_init(&ps->lx, src, len);
+    ps->have_tok = 0;
+    advance(ps);
+    e = parse_expression(ps, 0);
+    ps->lx = save_lx;
+    ps->tok = save_tok;
+    ps->have_tok = save_have;
+    ps->prev_line = save_prev;
+    return e;
+}
+
+/* `a${x}b${y}c` вЂ” С†РµРїРѕС‡РєР° + РёР· СЃС‚СЂРѕРє Рё РІС‹СЂР°Р¶РµРЅРёР№. */
+static jsnode_t *parse_template(jsparser_t *ps)
+{
+    const char *t = ps->tok.text;
+    unsigned n = ps->tok.len;
+    unsigned i = 0u, start = 0u;
+    jsnode_t *acc = 0;
+
+    advance(ps);                        /* С‚РѕРєРµРЅ СѓР¶Рµ Р·Р°Р±СЂР°РЅ РІ t/n */
+    while (i < n) {
+        if (t[i] == '$' && i + 1u < n && t[i + 1u] == '{') {
+            unsigned j = i + 2u, depth = 1u;
+
+            acc = join_concat(ps, acc, lit_string(ps, t + start, i - start));
+            while (j < n) {
+                if (t[j] == '\\' && j + 1u < n) { j += 2u; continue; }
+                if (t[j] == '{') ++depth;
+                else if (t[j] == '}') {
+                    if (--depth == 0u) break;
+                }
+                ++j;
+            }
+            if (j >= n) { ps->err = "unterminated ${"; return NULL; }
+            {
+                jsnode_t *e = parse_sub_expr(ps, t + i + 2u, j - i - 2u);
+                if (!e) return NULL;
+                acc = join_concat(ps, acc, e);
+            }
+            i = j + 1u;
+            start = i;
+            continue;
+        }
+        ++i;
+    }
+    if (start < n || !acc)
+        acc = join_concat(ps, acc, lit_string(ps, t + start, n - start));
+    return acc;
+}
+
+/* --- РєР»Р°СЃСЃС‹ ----------------------------------------------------------- */
+static int name_is(const char *n, unsigned len, const char *want)
+{
+    unsigned i = 0;
+
+    while (want[i] && i < len) {
+        if (n[i] != want[i]) return 0;
+        ++i;
+    }
+    return want[i] == '\0' && i == len;
+}
+
+/* Посмотреть тип/код токена, следующего за текущим, не сдвигая парсер.
+ * 1 если следующий токен — punct с кодом `code`; иначе 0. */
+static int peek_next_punct(jsparser_t *ps, int code)
+{
+    jslex_t save_lx = ps->lx;
+    jstok_t save_tok = ps->tok;
+    int save_have = ps->have_tok;
+    unsigned save_prev = ps->prev_line;
+    int save_pool_used = (int)ps->pool_used;
+    int r = 0;
+
+    advance(ps);            /* have_tok=0 */
+    if (peek(ps) > 0 &&
+        ps->tok.type == JS_TOK_PUNCT && ps->tok.code == code)
+        r = 1;
+    ps->lx = save_lx;
+    ps->tok = save_tok;
+    ps->have_tok = save_have;
+    ps->prev_line = save_prev;
+    ps->pool_used = (unsigned)save_pool_used;
+    return r;
+}
+
+static jsnode_t *stmt_of_expr(jsparser_t *ps, jsnode_t *e)
+{
+    jsnode_t *st = node_new(ps, JSN_EXPR_STMT);
+
+    st->b = e;
+    return st;
+}
+
+/* this.<name> = <fn>; */
+static jsnode_t *this_method_stmt(jsparser_t *ps, const char *name,
+                                  unsigned len, jsnode_t *fn)
+{
+    jsnode_t *as = node_new(ps, JSN_ASSIGN);
+    jsnode_t *mem = node_new(ps, JSN_MEMBER);
+    jsnode_t *obj = node_new(ps, JSN_IDENT);
+    jsnode_t *prop = node_new(ps, JSN_IDENT);
+
+    obj->name = "this";
+    obj->name_len = 4;
+    prop->name = name;
+    prop->name_len = len;
+    mem->a = obj;
+    mem->b = prop;
+    mem->is_index = 0;
+    as->a = mem;
+    as->b = fn;
+    as->op = JS_PUNC_ASSIGN;
+    return stmt_of_expr(ps, as);
+}
+
+/* class [Name] [extends Base] { constructor(){} m(){} static s(){} }
+ * Р Р°Р·РІРѕСЂР°С‡РёРІР°РµС‚СЃСЏ РІ С„СѓРЅРєС†РёСЋ-РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ: С‡С‚РѕР±С‹ РѕР±РѕР№С‚РёСЃСЊ Р±РµР· С†РµРїРѕС‡РєРё
+ * РїСЂРѕС‚РѕС‚РёРїРѕРІ, РјРµС‚РѕРґС‹ РЅР°РІРµС€РёРІР°СЋС‚СЃСЏ РЅР° this РІ СЃР°РјРѕРј РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂРµ. */
+static jsnode_t *parse_class(jsparser_t *ps, int as_statement)
+{
+    const char *cname = 0;
+    unsigned cname_len = 0;
+    jsnode_t *parent = 0;
+    jsnode_t *fn, *ctor_body = 0;
+    jsnode_t *methods[24];
+    const char *mnames[24];
+    unsigned mlens[24];
+    unsigned nmethods = 0, i;
+
+    if (peek_is(ps, JS_TOK_IDENT, -1)) {
+        cname = ps->tok.text;
+        cname_len = ps->tok.len;
+        advance(ps);
+    }
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_EXTENDS)) {
+        advance(ps);
+        parent = parse_expression(ps, 13);
+        if (!parent) return NULL;
+    }
+    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+        ps->err = "expected { after class";
+        return NULL;
+    }
+    advance(ps);
+
+    fn = node_new(ps, JSN_FUNCTION);
+    fn->op = 2;                 /* РјР°СЂРєРµСЂ: РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂ РєР»Р°СЃСЃР° */
+    fn->c = parent;             /* РІС‹СЂР°Р¶РµРЅРёРµ Р±Р°Р·РѕРІРѕРіРѕ РєР»Р°СЃСЃР° */
+    fn->name = cname;
+    fn->name_len = cname_len;
+
+    while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+        int is_static = 0;
+        const char *mname = 0;
+        unsigned mnl = 0;
+        jsnode_t *mf, *mb;
+
+        if (peek(ps) <= 0) { ps->err = "unterminated class body"; return NULL; }
+        if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_STATIC)) {
+            advance(ps);
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+                /* static { ... } — блок статической инициализации (ES2022):
+                 * разбираем как тело класса, чтобы не ломать парсер. */
+                advance(ps);
+                jsnode_t *sblk = node_new(ps, JSN_BLOCK);
+                while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+                    jsnode_t *st = parse_statement(ps);
+                    if (!st) return NULL;
+                    if (node_add_child(ps, sblk, st) < 0) return NULL;
+                }
+                advance(ps);
+                (void)sblk;   /* инициализацию не выполняем — только парсим */
+                continue;
+            }
+            is_static = 1;
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LBRACK)) {
+            /* РІС‹С‡РёСЃР»СЏРµРјРѕРµ РёРјСЏ РјРµС‚РѕРґР° класРѕРІ: [i(545)](){...} */
+
+            advance(ps);
+            {
+                jsnode_t *k = parse_expression(ps, 0);
+
+                if (!k) return NULL;
+            }
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) {
+                ps->err = "expected ] in method name";
+                return NULL;
+            }
+            advance(ps);
+            mname = 0;
+            mnl = 0;
+        } else {
+            /* Модификаторы метода: async foo(){}, get/set x(){}, генератор
+             * *name(){}, async *name(){}. Определяем по следующему токену:
+             * если НЕ '(' и НЕ '=' и НЕ ';' — это квалификатор, пропускаем. */
+            for (;;) {
+                int is_mod = 0;
+
+                if (ps->tok.type == JS_TOK_PUNCT &&
+                    ps->tok.code == JS_PUNC_STAR) {
+                    is_mod = 1;
+                } else if (ps->tok.type == JS_TOK_IDENT &&
+                           (name_is(ps->tok.text, ps->tok.len, "async") ||
+                            name_is(ps->tok.text, ps->tok.len, "get") ||
+                            name_is(ps->tok.text, ps->tok.len, "set")) &&
+                           !peek_next_punct(ps, JS_PUNC_LPAREN) &&
+                           !peek_next_punct(ps, JS_PUNC_ASSIGN) &&
+                           !peek_next_punct(ps, JS_PUNC_SEMI)) {
+                    is_mod = 1;
+                }
+                if (!is_mod) break;
+                advance(ps);
+            }
+            /* теперь ps->tok — настоящее имя метода */
+            if (ps->tok.type != JS_TOK_IDENT) {
+                ps->err = "expected method name";
+                return NULL;
+            }
+            mname = ps->tok.text;
+            mnl = ps->tok.len;
+            advance(ps);
+        }
+        if (!mname) {
+            mname = "__g";
+            mnl = 3;
+        } else {
+            mname = ps->tok.text;
+            mnl = ps->tok.len;
+            advance(ps);
+        }
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( in method"; return NULL; }
+        advance(ps);
+        mf = node_new(ps, JSN_FUNCTION);
+        while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+            jsnode_t *a;
+
+            if (peek(ps) <= 0) { ps->err = "unterminated params"; return NULL; }
+            a = node_new(ps, JSN_IDENT);
+            a->name = ps->tok.text;
+            a->name_len = ps->tok.len;
+            advance(ps);
+            if (node_add_child(ps, mf, a) < 0) return NULL;
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+        }
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) { ps->err = "expected { in method"; return NULL; }
+        advance(ps);
+        mb = node_new(ps, JSN_BLOCK);
+        while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+            jsnode_t *st = parse_statement(ps);
+
+            if (!st) return NULL;
+            if (node_add_child(ps, mb, st) < 0) return NULL;
+        }
+        advance(ps);
+        mf->b = mb;
+        if (!is_static && name_is(mname, mnl, "constructor")) {
+            ctor_body = mb;
+            for (i = 0; i < mf->child_count; ++i) {
+                if (node_add_child(ps, fn, mf->children[i]) < 0) return NULL;
+            }
+        } else if (!is_static && nmethods < 24u) {
+            mnames[nmethods] = mname;
+            mlens[nmethods] = mnl;
+            methods[nmethods] = mf;
+            ++nmethods;
+        }
+    }
+    advance(ps);                /* } */
+
+    if (!ctor_body) {
+        ctor_body = node_new(ps, JSN_BLOCK);
+        if (parent) {
+            /* extends Р±РµР· СЏРІРЅРѕРіРѕ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂР°: РІС‹Р·С‹РІР°РµРј Р±Р°Р·РѕРІС‹Р№ */
+            jsnode_t *call = node_new(ps, JSN_CALL);
+            jsnode_t *cal = node_new(ps, JSN_IDENT);
+
+            cal->name = "__super";
+            cal->name_len = 7;
+            call->a = cal;
+            if (node_add_child(ps, ctor_body, stmt_of_expr(ps, call)) < 0) return NULL;
+            /* this РѕР±СЏР·Р°РЅ СЃСѓС‰РµСЃС‚РІРѕРІР°С‚СЊ РґРѕ super() вЂ” СЃРѕР·РґР°С‘С‚ РІС‹Р·РѕРІ new (inst) */
+        }
+    }
+    for (i = 0; i < nmethods; ++i) {
+        if (node_add_child(ps, ctor_body,
+                           this_method_stmt(ps, mnames[i], mlens[i],
+                                            methods[i])) < 0)
+            return NULL;
+    }
+    fn->b = ctor_body;
+
+    if (!as_statement || !cname) return fn;
+    {
+        jsnode_t *v = node_new(ps, JSN_VAR);
+        jsnode_t *as = node_new(ps, JSN_ASSIGN);
+        jsnode_t *id = node_new(ps, JSN_IDENT);
+
+        id->name = cname;
+        id->name_len = cname_len;
+        as->a = id;
+        as->b = fn;
+        as->op = JS_PUNC_ASSIGN;
+        if (node_add_child(ps, v, as) < 0) return NULL;
+        return v;
+    }
+}
+
+/* --- primary / postfix / unary ------------------------------------------- */
+/* РњРµС‚РѕРґ РёР»Рё Р°РєСЃРµСЃСЃРѕСЂ РІ РѕР±СЉРµРєС‚РЅРѕРј Р»РёС‚РµСЂР°Р»Рµ: (params){body} -> JSN_FUNCTION.
+ * Р’С‹Р·С‹РІР°РµС‚СЃСЏ, РєРѕРіРґР° СѓР¶Рµ РїСЂРѕС‡РёС‚Р°РЅРѕ РёРјСЏ, С‚РµРєСѓС‰РёР№ С‚РѕРєРµРЅ вЂ” '(' . */
+static jsnode_t *parse_obj_func(jsparser_t *ps)
+{
+    jsnode_t *mf, *mb;
+
+    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+        ps->err = "expected ( in method";
+        return NULL;
+    }
+    advance(ps);
+    mf = node_new(ps, JSN_FUNCTION);
+    while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+        jsnode_t *a;
+
+        if (peek(ps) <= 0) { ps->err = "unterminated params"; return NULL; }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS)) advance(ps);
+        a = node_new(ps, JSN_IDENT);
+        a->name = ps->tok.text;
+        a->name_len = ps->tok.len;
+        advance(ps);
+        if (node_add_child(ps, mf, a) < 0) return NULL;
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+    }
+    advance(ps);
+    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+        ps->err = "expected { in method";
+        return NULL;
+    }
+    advance(ps);
+    mb = node_new(ps, JSN_BLOCK);
+    while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+        jsnode_t *st = parse_statement(ps);
+
+        if (!st) return NULL;
+        if (node_add_child(ps, mb, st) < 0) return NULL;
+    }
+    advance(ps);
+    mf->b = mb;
+    return mf;
+}
+
+static jsnode_t *parse_primary(jsparser_t *ps)
+{
+    jsnode_t *n;
+    if (peek(ps) <= 0) { ps->err = "unexpected end of input"; return NULL; }
+
+    /* async function / async x=>{} / async (a)=>{} — пропускаем async, движок
+     * без генераторов/await, но парсить обязано. */
+    if (ps->tok.type == JS_TOK_IDENT && ps->tok.len == 5u &&
+        memcmp(ps->tok.text, "async", 5u) == 0) {
+        jsparser_t save_async = *ps;
+
+        advance(ps);
+        if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_FUNCTION))
+            return parse_primary(ps);          /* перезапуск на function */
+        if (peek(ps) > 0 && (ps->tok.type == JS_TOK_IDENT ||
+                             (ps->tok.type == JS_TOK_PUNCT &&
+                              (ps->tok.code == JS_PUNC_LPAREN ||
+                               ps->tok.code == JS_PUNC_LCURLY)))) {
+            /* пробуем как стрелку: async x => ... / async (...) => ... */
+            return parse_primary(ps);
+        }
+        *ps = save_async;
+    }
+
+    /* await expr — префикс в async-контексте; движок без сопрограмм, поэтому
+     * просто возвращаем подвыражение (await P() → P()). */
+    if (ps->tok.type == JS_TOK_IDENT && ps->tok.len == 5u &&
+        memcmp(ps->tok.text, "await", 5u) == 0) {
+        jsparser_t save_await = *ps;
+
+        advance(ps);
+        if (peek(ps) > 0 && (ps->tok.type == JS_TOK_IDENT ||
+                             ps->tok.type == JS_TOK_NUMBER ||
+                             ps->tok.type == JS_TOK_STRING ||
+                             ps->tok.type == JS_TOK_TEMPLATE ||
+                             (ps->tok.type == JS_TOK_PUNCT &&
+                              (ps->tok.code == JS_PUNC_LPAREN ||
+                               ps->tok.code == JS_PUNC_LBRACK ||
+                               ps->tok.code == JS_PUNC_LCURLY)))) {
+            return parse_primary(ps);
+        }
+        *ps = save_await;
+    }
+
+    if (ps->tok.type == JS_TOK_NUMBER) {
+        n = node_new(ps, JSN_LITERAL);
+        n->lit_kind = JSL_NUM; n->num = ps->tok.num;
+        advance(ps); return n;
+    }
+    if (ps->tok.type == JS_TOK_TEMPLATE) return parse_template(ps);
+    if (ps->tok.type == JS_TOK_STRING) {
+        n = node_new(ps, JSN_LITERAL);
+        n->lit_kind = (ps->tok.code == JS_STR_REGEX) ? JSL_REGEX : JSL_STR;
+        n->str = ps->tok.text; n->str_len = ps->tok.len;
+        advance(ps); return n;
+    }
+    if (ps->tok.type == JS_TOK_IDENT) {
+        n = node_new(ps, JSN_IDENT);
+        n->name = ps->tok.text; n->name_len = ps->tok.len;
+        advance(ps);
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ARROW)) {
+            jsnode_t *params[1];
+
+            params[0] = n;
+            advance(ps);
+            return make_arrow(ps, params, 1);
+        }
+        return n;
+    }
+    if (ps->tok.type == JS_TOK_KEYWORD) {
+        if (ps->tok.code == JS_KW_NULL)  { n = node_new(ps, JSN_LITERAL); n->lit_kind = JSL_NULL; advance(ps); return n; }
+        if (ps->tok.code == JS_KW_TRUE)  { n = node_new(ps, JSN_LITERAL); n->lit_kind = JSL_BOOL; n->num = 1; advance(ps); return n; }
+        if (ps->tok.code == JS_KW_FALSE) { n = node_new(ps, JSN_LITERAL); n->lit_kind = JSL_BOOL; n->num = 0; advance(ps); return n; }
+        if (ps->tok.code == JS_KW_THIS)  { n = node_new(ps, JSN_IDENT); n->name = "this"; n->name_len = 4; advance(ps); return n; }
+        if (ps->tok.code == JS_KW_CLASS) {
+            advance(ps);
+            return parse_class(ps, 0);
+        }
+        if (ps->tok.code == JS_KW_SUPER) {
+            n = node_new(ps, JSN_IDENT);
+            n->name = "__super";
+            n->name_len = 7;
+            advance(ps);
+            return n;
+        }
+        if (ps->tok.code == JS_KW_FUNCTION) {
+            advance(ps);
+            n = node_new(ps, JSN_FUNCTION);
+            if (peek_is(ps, JS_TOK_IDENT, -1)) {
+                n->name = ps->tok.text; n->name_len = ps->tok.len; advance(ps);
+            }
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after function"; return NULL; }
+            advance(ps);
+            {
+                jsnode_t *prelude = node_new(ps, JSN_BLOCK);
+                jsnode_t *parr[16];
+                unsigned np = 0;
+
+                if (!parse_param_list(ps, parr, &np, prelude)) return NULL;
+                for (unsigned pi = 0; pi < np; ++pi)
+                    if (node_add_child(ps, n, parr[pi]) < 0) return NULL;
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) { ps->err = "expected { for function body"; return NULL; }
+                advance(ps);
+                jsnode_t *body = node_new(ps, JSN_BLOCK);
+                while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+                    jsnode_t *st = parse_statement(ps);
+
+                    if (!st) return NULL;
+                    if (node_add_child(ps, body, st) < 0) return NULL;
+                }
+                advance(ps);
+                if (prelude->child_count) {
+                    jsnode_t *nb = node_new(ps, JSN_BLOCK);
+                    unsigned qi;
+
+                    for (qi = 0; qi < prelude->child_count; ++qi)
+                        if (node_add_child(ps, nb, prelude->children[qi]) < 0)
+                            return NULL;
+                    for (qi = 0; qi < body->child_count; ++qi)
+                        if (node_add_child(ps, nb, body->children[qi]) < 0)
+                            return NULL;
+                    body = nb;
+                }
+                n->b = body;
+            }
+            return n;
+        }
+        if (ps->tok.code == JS_KW_NEW) {
+            /* new Callee(args) - Callee is a member chain without the call. */
+            advance(ps);
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DOT)) {
+                /* new.target вЂ” СЂРµР°Р»РёР·Р°С†РёРё РЅРµС‚, РІРµСЂРЅС‘Рј undefined */
+                advance(ps);
+                if (peek(ps) > 0 && ps->tok.type == JS_TOK_IDENT &&
+                    ps->tok.len == 6u && memcmp(ps->tok.text, "target", 6u) == 0) {
+                    advance(ps);
+                    n = node_new(ps, JSN_LITERAL);
+                    n->lit_kind = JSL_UNDEF;
+                    return n;
+                }
+                ps->err = "unexpected token after new.";
+                return NULL;
+            }
+            jsnode_t *callee = parse_primary(ps);
+            if (!callee) return NULL;
+            for (;;) {
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DOT) ||
+                    peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LBRACK)) {
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DOT)) {
+                        advance(ps);
+                        if (peek(ps) <= 0) { ps->err = "expected property"; return NULL; }
+                        jsnode_t *m = node_new(ps, JSN_MEMBER);
+                        m->a = callee; m->is_index = 0;
+                        m->b = node_new(ps, JSN_IDENT);
+                        m->b->name = ps->tok.text; m->b->name_len = ps->tok.len;
+                        advance(ps);
+                        callee = m;
+                    } else {
+                        advance(ps);
+                        jsnode_t *idx = parse_expression(ps, 0);
+                        if (!idx) return NULL;
+                        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) { ps->err = "expected ]"; return NULL; }
+                        advance(ps);
+                        jsnode_t *m = node_new(ps, JSN_MEMBER);
+                        m->a = callee; m->b = idx; m->is_index = 1;
+                        callee = m;
+                    }
+                } else {
+                    break;
+                }
+            }
+            n = node_new(ps, JSN_CALL);
+            n->a = callee;
+            n->op = 99;    /* marker: new */
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+                advance(ps);
+                while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                    int spread = peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS);
+                    jsnode_t *a;
+
+                    if (spread) advance(ps);
+                    a = parse_expression(ps, 1);
+                    if (!a) return NULL;
+                    if (spread) a->op = JS_OP_SPREAD;
+                    if (node_add_child(ps, n, a) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                }
+                advance(ps);
+            }
+            return n;
+        }
+        ps->err = "unexpected keyword in expression";
+        return NULL;
+    }
+    if (ps->tok.type == JS_TOK_PUNCT) {
+        if (ps->tok.code == JS_PUNC_LPAREN) {
+            /* РЎРЅР°С‡Р°Р»Р° РїСЂРѕР±СѓРµРј СѓРІРёРґРµС‚СЊ СЃРїРёСЃРѕРє РїР°СЂР°РјРµС‚СЂРѕРІ СЃС‚СЂРµР»РєРё. РЎРѕСЃС‚РѕСЏРЅРёРµ
+             * РїР°СЂСЃРµСЂР° РєРѕРїРёСЂСѓРµС‚СЃСЏ С†РµР»РёРєРѕРј, РїСЂРё РЅРµСѓРґР°С‡Рµ вЂ” РѕС‚РєР°С‚. */
+            {
+                jsparser_t save = *ps;
+                jsnode_t *params[16];
+                jsnode_t *prelude = node_new(ps, JSN_BLOCK);
+                unsigned np = 0;
+
+                advance(ps);
+                if (parse_param_list(ps, params, &np, prelude)) {
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ARROW)) {
+                        advance(ps);
+                        return make_arrow_ex(ps, params, np, prelude);
+                    }
+                }
+                *ps = save;
+            }
+            advance(ps);
+            jsnode_t *e = parse_expression(ps, 0);
+            if (!e) return NULL;
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected )"; return NULL; }
+            advance(ps);
+            return e;
+        }
+        if (ps->tok.code == JS_PUNC_LBRACK) {
+            advance(ps);
+            n = node_new(ps, JSN_LITERAL);   /* array literal: JSL_ARR */
+            n->lit_kind = JSL_ARR;
+            while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) {
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) {
+                    /* elision keeps indices aligned: push a hole marker */
+                    advance(ps);
+                    jsnode_t *hole = node_new(ps, JSN_LITERAL);
+                    hole->lit_kind = JSL_UNDEF;
+                    if (node_add_child(ps, n, hole) < 0) return NULL;
+                    continue;
+                }
+                int spread = peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS);
+                jsnode_t *e;
+
+                if (spread) advance(ps);
+                e = parse_expression(ps, 1);
+                if (!e) return NULL;
+                if (spread) e->op = JS_OP_SPREAD;
+                if (!spread && e->kind == JSN_IDENT &&
+                    peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                    /* РїР°С‚С‚РµСЂРЅ РјР°СЃСЃРёРІР° СЃ Р·РЅР°С‡РµРЅРёРµРј РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ: var [a = 5] = arr */
+                    jsnode_t *def, *as;
+
+                    advance(ps);
+                    def = parse_expression(ps, 2);
+                    if (!def) return NULL;
+                    as = node_new(ps, JSN_ASSIGN);
+                    as->a = e;
+                    as->b = def;
+                    as->op = JS_PUNC_ASSIGN;
+                    e = as;
+                }
+                if (node_add_child(ps, n, e) < 0) return NULL;
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+            }
+            advance(ps);
+            return n;
+        }
+        if (ps->tok.code == JS_PUNC_LCURLY) {
+            advance(ps);
+            n = node_new(ps, JSN_LITERAL);  /* object literal: children = pairs */
+            n->lit_kind = JSL_OBJ;
+            while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+                jsnode_t *key;
+                if (peek(ps) <= 0) { ps->err = "unterminated object"; return NULL; }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS)) {
+                    jsnode_t *src;
+
+                    advance(ps);
+                    src = parse_expression(ps, 1);
+                    if (!src) return NULL;
+                    src->op = JS_OP_SPREAD;
+                    if (node_add_child(ps, n, src) < 0) return NULL;
+                    if (node_add_child(ps, n, node_new(ps, JSN_LITERAL)) < 0)
+                        return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    continue;
+                }
+                /* ES6: { get name(){...} } / { set name(v){...} } */
+                if (ps->tok.type == JS_TOK_IDENT &&
+                    (name_is(ps->tok.text, ps->tok.len, "get") ||
+                     name_is(ps->tok.text, ps->tok.len, "set"))) {
+                    int is_get = (ps->tok.text[0] == 'g');
+                    jsparser_t save_acc = *ps;
+                    jsnode_t *akey, *afn;
+
+                    advance(ps);
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON) ||
+                        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA) ||
+                        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY) ||
+                        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN) ||
+                        peek(ps) <= 0) {
+                        *ps = save_acc;         /* СЌС‚Рѕ РѕР±С‹С‡РЅС‹Р№ РєР»СЋС‡ "get" */
+                    } else {
+                        akey = node_new(ps, JSN_LITERAL);
+                        if (ps->tok.type == JS_TOK_NUMBER) {
+                            akey->lit_kind = JSL_NUM;
+                            akey->num = ps->tok.num;
+                        } else if (ps->tok.type == JS_TOK_STRING ||
+                                   ps->tok.type == JS_TOK_IDENT ||
+                                   ps->tok.type == JS_TOK_KEYWORD) {
+                            akey->lit_kind = JSL_STR;
+                            akey->str = ps->tok.text;
+                            akey->str_len = ps->tok.len;
+                        } else {
+                            ps->err = "bad accessor name";
+                            return NULL;
+                        }
+                        advance(ps);
+                        afn = parse_obj_func(ps);
+                        if (!afn) return NULL;
+                        afn->op = is_get ? 3 : 4;   /* 3 = getter, 4 = setter */
+                        if (node_add_child(ps, n, akey) < 0) return NULL;
+                        if (node_add_child(ps, n, afn) < 0) return NULL;
+                        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                        continue;
+                    }
+                }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LBRACK)) {
+                    /* ES6: {[expr]: value} вЂ” РІС‹С‡РёСЃР»РёРј РєР»СЋС‡ */
+                    jsnode_t *kexpr, *v;
+
+                    advance(ps);
+                    kexpr = parse_expression(ps, 0);
+                    if (!kexpr) return NULL;
+                    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) {
+                        ps->err = "expected ] in computed key";
+                        return NULL;
+                    }
+                    advance(ps);
+                    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON)) {
+                        ps->err = "expected : after computed key";
+                        return NULL;
+                    }
+                    advance(ps);
+                    v = parse_expression(ps, 2);
+                    if (!v) return NULL;
+                    if (node_add_child(ps, n, kexpr) < 0) return NULL;
+                    if (node_add_child(ps, n, v) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    continue;
+                }
+                key = node_new(ps, JSN_LITERAL);
+                if (ps->tok.type == JS_TOK_STRING) {
+                    key->lit_kind = JSL_STR;
+                    key->str = ps->tok.text; key->str_len = ps->tok.len;
+                    advance(ps);
+                } else if (ps->tok.type == JS_TOK_IDENT) {
+                    key->lit_kind = JSL_STR;
+                    key->str = ps->tok.text; key->str_len = ps->tok.len;
+                    advance(ps);
+                } else if (ps->tok.type == JS_TOK_NUMBER) {
+                    key->lit_kind = JSL_NUM;
+                    key->num = ps->tok.num;
+                    advance(ps);
+                } else if (ps->tok.type == JS_TOK_KEYWORD) {
+                    /* reserved words are legal property names in ES5 */
+                    key->lit_kind = JSL_STR;
+                    key->str = ps->tok.text; key->str_len = ps->tok.len;
+                    advance(ps);
+                } else {
+                    ps->err = "bad object key";
+                    return NULL;
+                }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN) &&
+                    key->lit_kind == JSL_STR) {
+                    /* РїР°С‚С‚РµСЂРЅРЅРѕРµ Р·РЅР°С‡РµРЅРёРµ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ: var {a = 5} = o */
+                    jsnode_t *def, *dst, *as;
+
+                    advance(ps);
+                    def = parse_expression(ps, 2);
+                    if (!def) return NULL;
+                    dst = node_new(ps, JSN_IDENT);
+                    dst->name = key->str;
+                    dst->name_len = key->str_len;
+                    as = node_new(ps, JSN_ASSIGN);
+                    as->a = dst;
+                    as->b = def;
+                    as->op = JS_PUNC_ASSIGN;
+                    if (node_add_child(ps, n, key) < 0) return NULL;
+                    if (node_add_child(ps, n, as) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    continue;
+                }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+                    /* ES6 СЃРѕРєСЂР°С‰С‘РЅРЅР°СЏ С„РѕСЂРјР°: { name(a){...} } */
+                    jsnode_t *mfn = parse_obj_func(ps);
+
+                    if (!mfn) return NULL;
+                    if (node_add_child(ps, n, key) < 0) return NULL;
+                    if (node_add_child(ps, n, mfn) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    continue;
+                }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON)) {
+                    advance(ps);
+                } else if (key->lit_kind == JSL_STR) {
+                    /* shorthand {a} is rare; treat as {a: a} via member ref */
+                    jsnode_t *ref = node_new(ps, JSN_IDENT);
+                    ref->name = key->str; ref->name_len = key->str_len;
+                    if (node_add_child(ps, n, key) < 0) return NULL;
+                    if (node_add_child(ps, n, ref) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    continue;
+                } else {
+                    ps->err = "expected : in object";
+                    return NULL;
+                }
+                jsnode_t *val = parse_expression(ps, 2);
+                if (!val) return NULL;
+                if (node_add_child(ps, n, key) < 0) return NULL;
+                if (node_add_child(ps, n, val) < 0) return NULL;
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+            }
+            advance(ps);
+            return n;
+        }
+    }
+    ps->err = "unexpected token in expression";
+    return NULL;
+}
+
+static jsnode_t *parse_postfix(jsparser_t *ps)
+{
+    jsnode_t *n = parse_primary(ps);
+    if (!n) return NULL;
+    for (;;) {
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DOT) ||
+            peek_is(ps, JS_TOK_PUNCT, JS_PUNC_OPTCHAIN)) {
+            int opt = peek_is(ps, JS_TOK_PUNCT, JS_PUNC_OPTCHAIN);
+
+            advance(ps);
+            if (opt && peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+                /* a?.(...) вЂ” РЅРµРѕР±СЏР·Р°С‚РµР»СЊРЅС‹Р№ РІС‹Р·РѕРІ */
+                jsnode_t *call = node_new(ps, JSN_CALL);
+
+                call->a = n;
+                call->op = 1;
+                advance(ps);
+                while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                    int spread = peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS);
+                    jsnode_t *a;
+
+                    if (spread) advance(ps);
+                    a = parse_expression(ps, 1);
+                    if (!a) return NULL;
+                    if (spread) a->op = JS_OP_SPREAD;
+                    if (node_add_child(ps, call, a) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+                    else break;
+                }
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                    ps->err = "expected ) in optional call";
+                    return NULL;
+                }
+                advance(ps);
+                n = call;
+                continue;
+            }
+            if (opt && peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LBRACK)) {
+                jsnode_t *m, *idx;
+
+                advance(ps);
+                idx = parse_expression(ps, 0);
+                if (!idx) return NULL;
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) {
+                    ps->err = "expected ]";
+                    return NULL;
+                }
+                advance(ps);
+                m = node_new(ps, JSN_MEMBER);
+                m->a = n; m->b = idx; m->is_index = 1; m->op = 1;
+                n = m;
+                continue;
+            }
+            if (peek(ps) <= 0) { ps->err = "expected property"; return NULL; }
+            {
+                jsnode_t *m = node_new(ps, JSN_MEMBER);
+
+                m->a = n; m->is_index = 0;
+                if (opt) m->op = 1;
+                m->b = node_new(ps, JSN_IDENT);
+                m->b->name = ps->tok.text; m->b->name_len = ps->tok.len;
+                advance(ps);
+                n = m;
+            }
+        } else if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LBRACK)) {
+            advance(ps);
+            jsnode_t *idx = parse_expression(ps, 0);
+            if (!idx) return NULL;
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RBRACK)) { ps->err = "expected ]"; return NULL; }
+            advance(ps);
+            jsnode_t *m = node_new(ps, JSN_MEMBER);
+            m->a = n; m->b = idx; m->is_index = 1;
+            n = m;
+        } else if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+            advance(ps);
+            jsnode_t *call = node_new(ps, JSN_CALL);
+            call->a = n;
+            while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                int spread = peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ELLIPSIS);
+                jsnode_t *a;
+
+                if (spread) advance(ps);
+                a = parse_expression(ps, 1);
+                if (!a) return NULL;
+                if (spread) a->op = JS_OP_SPREAD;
+                if (node_add_child(ps, call, a) < 0) return NULL;
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) advance(ps);
+            }
+            advance(ps);
+            n = call;
+        } else if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_INC) ||
+                   peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DEC)) {
+            int op = ps->tok.code;
+            advance(ps);
+            jsnode_t *u = node_new(ps, JSN_UNARY);
+            u->op = op;
+            u->b = n;
+            u->is_index = 1;   /* mark: postfix */
+            n = u;
+        } else {
+            break;
+        }
+    }
+    return n;
+}
+
+static jsnode_t *parse_unary(jsparser_t *ps)
+{
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_NOT) ||
+        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_MINUS) ||
+        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_TILDE) ||
+        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_PLUS) ||
+        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_INC) ||
+        peek_is(ps, JS_TOK_PUNCT, JS_PUNC_DEC)) {
+        int op = ps->tok.code;
+        advance(ps);
+        jsnode_t *r = parse_unary(ps);
+        if (!r) return NULL;
+        jsnode_t *u = node_new(ps, JSN_UNARY);
+        u->op = op; u->b = r;
+        return u;
+    }
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_TYPEOF)) {
+        advance(ps);
+        jsnode_t *r = parse_unary(ps);
+        if (!r) return NULL;
+        jsnode_t *u = node_new(ps, JSN_UNARY);
+        u->op = JS_KW_TYPEOF; u->b = r;
+        return u;
+    }
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_VOID)) {
+        advance(ps);
+        jsnode_t *r = parse_unary(ps);
+        if (!r) return NULL;
+        jsnode_t *u = node_new(ps, JSN_UNARY);
+        u->op = JS_KW_VOID; u->b = r;
+        return u;
+    }
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_DELETE)) {
+        advance(ps);
+        jsnode_t *r = parse_unary(ps);
+        if (!r) return NULL;
+        jsnode_t *u = node_new(ps, JSN_UNARY);
+        u->op = JS_KW_DELETE; u->b = r;
+        return u;
+    }
+    return parse_postfix(ps);
+}
+
+static jsnode_t *parse_expression_impl(jsparser_t *ps, int min_prec)
+{
+    jsnode_t *lhs = parse_unary(ps);
+    if (!lhs) return NULL;
+
+    for (;;) {
+        if (peek(ps) <= 0) return lhs;
+        int code = ps->tok.code;
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_QUESTION) && min_prec <= 3) {
+            /* cond ? a : b -- right-associative, binds looser than || */
+            advance(ps);
+            jsnode_t *mid = parse_expression(ps, 2);
+            if (!mid) return NULL;
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON)) {
+                ps->err = "expected : in ternary";
+                return NULL;
+            }
+            advance(ps);
+            jsnode_t *els = parse_expression(ps, 2);
+            if (!els) return NULL;
+            jsnode_t *t = node_new(ps, JSN_IF);
+            t->a = lhs; t->b = mid; t->c = els;
+            lhs = t;
+            continue;
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA) && min_prec == 0) {
+            /* comma operator: evaluate both, yield the right one */
+            advance(ps);
+            jsnode_t *rhs = parse_expression(ps, 2);
+            if (!rhs) return NULL;
+            jsnode_t *b = node_new(ps, JSN_BIN);
+            b->op = JS_PUNC_COMMA; b->a = lhs; b->b = rhs;
+            lhs = b;
+            continue;
+        }
+        if (min_prec <= 10 &&
+            (peek_is(ps, JS_TOK_KEYWORD, JS_KW_IN) ||
+             peek_is(ps, JS_TOK_KEYWORD, JS_KW_INSTANCEOF))) {
+            /* relational-level keyword operators */
+            int is_in = peek_is(ps, JS_TOK_KEYWORD, JS_KW_IN);
+            advance(ps);
+            jsnode_t *rhs = parse_expression(ps, 10);
+            if (!rhs) return NULL;
+            jsnode_t *b = node_new(ps, JSN_BIN);
+            b->op = is_in ? JS_OP_IN : JS_OP_INSTANCEOF;
+            b->a = lhs; b->b = rhs;
+            lhs = b;
+            continue;
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, code)) {
+            int p = prec_of_punc(code);
+            if (p == 0 || p < min_prec) return lhs;
+            int is_assign = (p == 2);
+            int right_assoc = is_assign || code == JS_PUNC_POW;
+            advance(ps);
+            /* right-associative for assignment and ** (a ** b ** c) */
+            int next_min = right_assoc ? p : p + 1;
+            jsnode_t *rhs = parse_expression(ps, next_min);
+            if (!rhs) return NULL;
+            if ((code == JS_PUNC_NULLISH_EQ || code == JS_PUNC_OR_EQ ||
+                 code == JS_PUNC_AND_EQ)) {
+                /* Р»РѕРіРёС‡РµСЃРєРёРµ РїСЂРёСЃРІР°РёРІР°РЅРёСЏ: СЃРѕРєСЂР°С‰С‘РЅРЅРѕРµ РІС‹С‡РёСЃР»РµРЅРёРµ СЂРµР°Р»РёР·СѓРµС‚ eval */
+                jsnode_t *as = node_new(ps, JSN_ASSIGN);
+                as->op = code; as->a = lhs; as->b = rhs;
+                lhs = as;
+            } else if (is_assign && code != JS_PUNC_ASSIGN) {
+                /* lower `x op= y` to `x = (x op y)` for the evaluator */
+                int binop = compound_to_binary(code);
+                jsnode_t *bin = node_new(ps, JSN_BIN);
+                bin->op = binop; bin->a = lhs; bin->b = rhs;
+                jsnode_t *as = node_new(ps, JSN_ASSIGN);
+                as->op = JS_PUNC_ASSIGN; as->a = lhs; as->b = bin;
+                lhs = as;
+            } else if (code == JS_PUNC_ASSIGN) {
+                /* plain assignment: a JSN_ASSIGN node, not a binary op */
+                jsnode_t *as = node_new(ps, JSN_ASSIGN);
+                as->op = JS_PUNC_ASSIGN; as->a = lhs; as->b = rhs;
+                lhs = as;
+            } else {
+                jsnode_t *b = node_new(ps, JSN_BIN);
+                b->op = code; b->a = lhs; b->b = rhs;
+                lhs = b;
+            }
+        } else {
+            return lhs;
+        }
+    }
+}
+
+/* Recursion guard: nested parentheses / call arguments / ternaries bottom
+ * out at JS_PARSE_MAX_DEPTH with a clean parse error instead of a stack
+ * overflow (the browser crashed with #PF on real Google scripts). */
+static jsnode_t *parse_expression(jsparser_t *ps, int min_prec)
+{
+    if (++ps->depth > JS_PARSE_MAX_DEPTH) {
+        if (!ps->err) ps->err = "expression nesting too deep";
+        return NULL;
+    }
+    jsnode_t *r = parse_expression_impl(ps, min_prec);
+    --ps->depth;
+    return r;
+}
+
+/* --- statements ------------------------------------------------------------ */
+static jsnode_t *parse_block_impl(jsparser_t *ps)
+{
+    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) { ps->err = "expected {"; return NULL; }
+    advance(ps);
+    jsnode_t *b = node_new(ps, JSN_BLOCK);
+    while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+        if (peek(ps) <= 0) { ps->err = "unterminated block"; return NULL; }
+        jsnode_t *s = parse_statement(ps);
+        if (!s) return NULL;
+        if (node_add_child(ps, b, s) < 0) return NULL;
+    }
+    advance(ps);
+    return b;
+}
+
+/* Recursion guard: nested { } blocks bottom out at JS_PARSE_MAX_DEPTH
+ * with a clean parse error instead of a stack overflow (#PF in browser). */
+static jsnode_t *parse_block(jsparser_t *ps)
+{
+    if (++ps->depth > JS_PARSE_MAX_DEPTH) {
+        if (!ps->err) ps->err = "block nesting too deep";
+        return NULL;
+    }
+    jsnode_t *r = parse_block_impl(ps);
+    --ps->depth;
+    return r;
+}
+
+static jsnode_t *parse_expression_statement(jsparser_t *ps)
+{
+    jsnode_t *e = parse_expression(ps, 0);
+    if (!e) return NULL;
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON) && e->kind == JSN_IDENT) {
+        /* labelled statement: ident : statement (label is dropped, the
+         * engine does not support labelled break/continue targets) */
+        advance(ps);
+        return parse_statement(ps);
+    }
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+    else if (!(e->kind == JSN_FUNCTION && e->name && e->name_len) &&
+             !asi_ok(ps)) {
+        /* a named function declaration needs no semicolon (ASI) */
+        ps->err = "expected ;";
+        return NULL;
+    }
+    jsnode_t *n = node_new(ps, JSN_EXPR_STMT);
+    n->b = e;
+    return n;
+}
+
+static jsnode_t *parse_statement(jsparser_t *ps)
+{
+    jsnode_t *n;
+
+    if (peek(ps) <= 0) { ps->err = "unexpected end of statements"; return NULL; }
+
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+        /* { … } в начале — блок ИЛИ объектный литерал (страницы кладут сюда
+         * JSON-состояние). Объектом считаем только если сразу после { идёт
+         * КВОТИРОВАННАЯ строка-ключ: это надёжный признак объекта
+         * ({ "a": 1 }), тогда как блоки в минифицированном коде часто
+         * начинаются с числа (if(){2===b…}) и объектом считаться не должны. */
+        jsparser_t save = *ps;
+
+        advance(ps);
+        if (peek(ps) > 0 && ps->tok.type == JS_TOK_STRING) {
+            jsnode_t *obj, *st;
+
+            *ps = save;
+            obj = parse_primary(ps);
+            if (!obj) return NULL;
+            st = node_new(ps, JSN_EXPR_STMT);
+            st->b = obj;
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+            else if (!asi_ok(ps)) { ps->err = "expected ;"; return NULL; }
+            return st;
+        }
+        *ps = save;
+        return parse_block(ps);
+    }
+
+    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) { advance(ps); return node_new(ps, JSN_BLOCK); }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_CLASS)) {
+        advance(ps);
+        return parse_class(ps, 1);
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_VAR) ||
+        peek_is(ps, JS_TOK_KEYWORD, JS_KW_LET) ||
+        peek_is(ps, JS_TOK_KEYWORD, JS_KW_CONST)) {
+        advance(ps);
+        n = node_new(ps, JSN_VAR);
+        for (;;) {
+            if (peek(ps) <= 0) { ps->err = "expected identifier after var"; return NULL; }
+            if (ps->tok.type != JS_TOK_IDENT) {
+                /* Р’РµР»С‚СЂСѓС‡РёРёР·Р°С†РёСЏ: var {a, b = 2} = o;  var [x, y] = arr; */
+                if (ps->tok.type == JS_TOK_PUNCT &&
+                    (ps->tok.code == JS_PUNC_LCURLY ||
+                     ps->tok.code == JS_PUNC_LBRACK)) {
+                    jsnode_t *pat = parse_primary(ps);
+                    jsnode_t *init;
+
+                    if (!pat) return NULL;
+                    if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                        ps->err = "expected = in destructuring";
+                        return NULL;
+                    }
+                    advance(ps);
+                    init = parse_expression(ps, 2);
+                    if (!init) return NULL;
+                    if (destr_expand(ps, n, pat, init) < 0) return NULL;
+                    if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) {
+                        advance(ps);
+                        continue;
+                    }
+                    break;
+                }
+                return NULL;
+            }
+            jsnode_t *decl = node_new(ps, JSN_IDENT);
+            decl->name = ps->tok.text; decl->name_len = ps->tok.len;
+            advance(ps);
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                advance(ps);
+                jsnode_t *init = parse_expression(ps, 2);   /* assignment ok: var t = a = new Y */
+                if (!init) return NULL;
+                jsnode_t *a = node_new(ps, JSN_ASSIGN);
+                a->a = decl; a->b = init; a->op = JS_PUNC_ASSIGN;
+                decl = a;
+            }
+            if (node_add_child(ps, n, decl) < 0) return NULL;
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) { advance(ps); continue; }
+            break;
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_RETURN)) {
+        advance(ps);
+        n = node_new(ps, JSN_RETURN);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI) && !asi_ok(ps)) {
+            jsnode_t *e = parse_expression(ps, 0);
+            if (!e) return NULL;
+            n->a = e;
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_BREAK) ||
+        peek_is(ps, JS_TOK_KEYWORD, JS_KW_CONTINUE)) {
+        int is_break = peek_is(ps, JS_TOK_KEYWORD, JS_KW_BREAK);
+        advance(ps);
+        if (peek_is(ps, JS_TOK_IDENT, 0)) {
+            /* labelled break/continue: the label is accepted and ignored
+             * (it resolves to the nearest matching loop in full JS) */
+            advance(ps);
+        }
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+        else if (!asi_ok(ps)) { ps->err = "expected ; after break/continue"; return NULL; }
+        return node_new(ps, is_break ? JSN_BREAK : JSN_CONTINUE);
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_THROW)) {
+        advance(ps);
+        n = node_new(ps, JSN_THROW);
+        n->b = parse_expression(ps, 0);
+        if (!n->b) return NULL;
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+        else if (!asi_ok(ps)) { ps->err = "expected ; after throw"; return NULL; }
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_DO)) {
+        advance(ps);
+        n = node_new(ps, JSN_DOWHILE);
+        {
+            jsnode_t *body = parse_statement(ps);
+            if (!body) return NULL;
+            if (node_add_child(ps, n, body) < 0) return NULL;
+        }
+        if (!peek_is(ps, JS_TOK_KEYWORD, JS_KW_WHILE)) { ps->err = "expected while after do"; return NULL; }
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after while"; return NULL; }
+        advance(ps);
+        n->a = parse_expression(ps, 0);
+        if (!n->a) return NULL;
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) after while"; return NULL; }
+        advance(ps);
+        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) advance(ps);
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_TRY)) {
+        advance(ps);
+        n = node_new(ps, JSN_TRY);
+        {
+            jsnode_t *blk = parse_block(ps);
+            if (!blk) return NULL;
+            if (node_add_child(ps, n, blk) < 0) return NULL;
+        }
+        if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_CATCH)) {
+            advance(ps);
+            if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) {
+                advance(ps);
+                if (peek(ps) <= 0 || ps->tok.type != JS_TOK_IDENT) {
+                    ps->err = "expected catch parameter";
+                    return NULL;
+                }
+            } else {
+                /* catch { } без параметра: заглушка-узел, чтобы индексы не съехали */
+                jsnode_t *dummy = node_new(ps, JSN_IDENT);
+
+                if (node_add_child(ps, n, dummy) < 0) return NULL;
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) {
+                    ps->err = "expected { after catch";
+                    return NULL;
+                }
+                advance(ps);
+                jsnode_t *cblk = node_new(ps, JSN_BLOCK);
+                while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+                    jsnode_t *st = parse_statement(ps);
+
+                    if (!st) return NULL;
+                    if (node_add_child(ps, cblk, st) < 0) return NULL;
+                }
+                advance(ps);
+                if (node_add_child(ps, n, cblk) < 0) return NULL;
+                return n;   /* РґР°Р»СЊС€Рµ РЅРµ РёРґС‘Рј: РїР°СЂСЃРёРј Р±Р»РѕРє СЃР°РјРё */
+            }
+            {
+                jsnode_t *param = node_new(ps, JSN_IDENT);
+                param->name = ps->tok.text; param->name_len = ps->tok.len;
+                advance(ps);
+                if (node_add_child(ps, n, param) < 0) return NULL;
+            }
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) after catch"; return NULL; }
+            advance(ps);
+            {
+                jsnode_t *blk = parse_block(ps);
+                if (!blk) return NULL;
+                if (node_add_child(ps, n, blk) < 0) return NULL;
+            }
+        } else {
+            jsnode_t *param = node_new(ps, JSN_LITERAL);
+            param->lit_kind = JSL_UNDEF;
+            if (node_add_child(ps, n, param) < 0) return NULL;
+            jsnode_t *blk = node_new(ps, JSN_BLOCK);
+            if (node_add_child(ps, n, blk) < 0) return NULL;
+        }
+        if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_FINALLY)) {
+            advance(ps);
+            {
+                jsnode_t *blk = parse_block(ps);
+                if (!blk) return NULL;
+                if (node_add_child(ps, n, blk) < 0) return NULL;
+            }
+        }
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_SWITCH)) {
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after switch"; return NULL; }
+        advance(ps);
+        n = node_new(ps, JSN_SWITCH);
+        {
+            jsnode_t *disc = parse_expression(ps, 0);
+            if (!disc) return NULL;
+            if (node_add_child(ps, n, disc) < 0) return NULL;
+        }
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) after switch"; return NULL; }
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LCURLY)) { ps->err = "expected { after switch"; return NULL; }
+        advance(ps);
+        while (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+            jsnode_t *group;
+            if (peek(ps) <= 0) { ps->err = "unterminated switch"; return NULL; }
+            if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_CASE)) {
+                advance(ps);
+                group = node_new(ps, JSN_BLOCK);
+                group->a = parse_expression(ps, 0);
+                if (!group->a) return NULL;
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON)) { ps->err = "expected : after case"; return NULL; }
+                advance(ps);
+            } else if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_DEFAULT)) {
+                advance(ps);
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COLON)) { ps->err = "expected : after default"; return NULL; }
+                advance(ps);
+                group = node_new(ps, JSN_BLOCK);
+                group->a = NULL;
+            } else {
+                ps->err = "unexpected token in switch";
+                return NULL;
+            }
+            /* statements of this group, up to the next case/default/} */
+            while (!peek_is(ps, JS_TOK_KEYWORD, JS_KW_CASE) &&
+                   !peek_is(ps, JS_TOK_KEYWORD, JS_KW_DEFAULT) &&
+                   !peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RCURLY)) {
+                jsnode_t *s;
+                if (peek(ps) <= 0) { ps->err = "unterminated switch"; return NULL; }
+                s = parse_statement(ps);
+                if (!s) return NULL;
+                if (node_add_child(ps, group, s) < 0) return NULL;
+            }
+            if (node_add_child(ps, n, group) < 0) return NULL;
+        }
+        advance(ps);
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_IF)) {
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after if"; return NULL; }
+        advance(ps);
+        n = node_new(ps, JSN_IF);
+        n->a = parse_expression(ps, 0);
+        if (!n->a) return NULL;
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) after if-cond"; return NULL; }
+        advance(ps);
+        n->b = parse_statement(ps);
+        if (!n->b) return NULL;
+        if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_ELSE)) {
+            advance(ps);
+            n->c = parse_statement(ps);
+            if (!n->c) return NULL;
+        }
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_WHILE)) {
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after while"; return NULL; }
+        advance(ps);
+        n = node_new(ps, JSN_WHILE);
+        n->a = parse_expression(ps, 0);
+        if (!n->a) return NULL;
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) after while"; return NULL; }
+        advance(ps);
+        n->b = parse_statement(ps);
+        if (!n->b) return NULL;
+        return n;
+    }
+
+    if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_FOR)) {
+        advance(ps);
+        if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_LPAREN)) { ps->err = "expected ( after for"; return NULL; }
+        advance(ps);
+        {
+            int is_forin = 0;
+            int for_of = 0;
+            jsnode_t *target = NULL;
+            jsnode_t *n_forvar = NULL;
+            int target_is_var = 0;
+            (void)n_forvar;
+
+            if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_VAR) ||
+                peek_is(ps, JS_TOK_KEYWORD, JS_KW_LET) ||
+                peek_is(ps, JS_TOK_KEYWORD, JS_KW_CONST)) {
+                advance(ps);
+                if (peek(ps) <= 0 ||
+                    (ps->tok.type != JS_TOK_IDENT &&
+                     !(ps->tok.type == JS_TOK_PUNCT &&
+                       (ps->tok.code == JS_PUNC_LBRACK ||
+                        ps->tok.code == JS_PUNC_LCURLY)))) {
+                    ps->err = "expected identifier after var";
+                    return NULL;
+                }
+                if (ps->tok.type == JS_TOK_IDENT) {
+                target = node_new(ps, JSN_IDENT);
+                target->name = ps->tok.text; target->name_len = ps->tok.len;
+                advance(ps);
+                target_is_var = 1;
+                } else {
+                    /* for (let [a,b] of X) / for (let {a,b} of X): паттерн */
+                    target = parse_primary(ps);
+                    if (!target) return NULL;
+                    target_is_var = 1;
+                }
+                if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                    /* var i = 0 in the classic for */
+                    advance(ps);
+                    {
+                        jsnode_t *init = parse_expression(ps, 2);
+                        if (!init) return NULL;
+                        jsnode_t *as = node_new(ps, JSN_ASSIGN);
+                        as->a = target; as->b = init; as->op = JS_PUNC_ASSIGN;
+                        target = as;
+                        target_is_var = 2;   /* full var decl + init */
+                    }
+                }
+                if (!peek_is(ps, JS_TOK_KEYWORD, JS_KW_IN) &&
+                    peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) {
+                    /* multiple declarators: for(var c=0, d=1; ...) - build a
+                     * full JSN_VAR and let the classic-for path use it */
+                    jsnode_t *varnode = node_new(ps, JSN_VAR);
+                    jsnode_t *first = (target_is_var == 2)
+                                    ? target : (jsnode_t *)target;
+                    if (target_is_var == 1) {
+                        if (node_add_child(ps, varnode, target) < 0) return NULL;
+                    } else {
+                        if (node_add_child(ps, varnode, first) < 0) return NULL;
+                    }
+                    while (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) {
+                        advance(ps);
+                        if (peek(ps) <= 0 || ps->tok.type != JS_TOK_IDENT) {
+                            ps->err = "expected identifier after ,";
+                            return NULL;
+                        }
+                        jsnode_t *decl = node_new(ps, JSN_IDENT);
+                        decl->name = ps->tok.text; decl->name_len = ps->tok.len;
+                        advance(ps);
+                        if (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_ASSIGN)) {
+                            advance(ps);
+                            jsnode_t *init2 = parse_expression(ps, 2);
+                            if (!init2) return NULL;
+                            jsnode_t *as2 = node_new(ps, JSN_ASSIGN);
+                            as2->a = decl; as2->b = init2; as2->op = JS_PUNC_ASSIGN;
+                            decl = as2;
+                        }
+                        if (node_add_child(ps, varnode, decl) < 0) return NULL;
+                    }
+                    n_forvar = varnode;
+                    target = varnode;
+                    target_is_var = 3;       /* complete declarator list */
+                }
+            } else if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI) &&
+                       !peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                /* РЎРЅР°С‡Р°Р»Р° РїСЂРѕР±СѓРµРј СЃР°РјСѓСЋ СѓР·РєСѓСЋ С„РѕСЂРјСѓ (x in y / x of y): postfix-С†РµРїРѕС‡РєР°.
+                 * Р•СЃР»Рё Р·Р° РЅРµР№ РЅРµ in/of вЂ” СЌС‚Рѕ РѕР±С‹С‡РЅС‹Р№ for, Рё init РјРѕР¶РµС‚ Р±С‹С‚СЊ
+                 * Р·Р°РїСЏС‚РѕР№: for (a=f(x), i=0; ...). */
+                jsparser_t save_for = *ps;
+                jsnode_t *narrow = parse_expression(ps, 13);
+
+                if (!narrow) return NULL;
+                if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_IN) ||
+                    (peek(ps) > 0 && ps->tok.type == JS_TOK_IDENT &&
+                     ps->tok.len == 2u && ps->tok.text[0] == 'o' &&
+                     ps->tok.text[1] == 'f')) {
+                    target = narrow;
+                    target_is_var = 0;
+                } else {
+                    *ps = save_for;
+                    target = parse_expression(ps, 0);
+                    if (!target) return NULL;
+                    target_is_var = 0;
+                }
+            }
+            {
+                int is_of = 0;
+
+                if (peek_is(ps, JS_TOK_KEYWORD, JS_KW_IN)) {
+                    advance(ps);
+                    is_forin = 1;
+                } else if (peek(ps) > 0 && ps->tok.type == JS_TOK_IDENT &&
+                           ps->tok.len == 2u && ps->tok.text[0] == 'o' &&
+                           ps->tok.text[1] == 'f') {
+                    advance(ps);
+                    is_forin = 1;
+                    is_of = 1;
+                }
+                if (is_forin && is_of) for_of = 1;
+            }
+            if (is_forin) {
+                jsnode_t *obj = parse_expression(ps, 0);
+                if (!obj) return NULL;
+                while (peek_is(ps, JS_TOK_PUNCT, JS_PUNC_COMMA)) {
+                    jsnode_t *nxt;
+                    jsnode_t *seq;
+
+                    advance(ps);
+                    nxt = parse_expression(ps, 0);
+                    if (!nxt) return NULL;
+                    seq = node_new(ps, JSN_BIN);
+                    seq->op = JS_OP_COMMA;
+                    seq->a = obj;
+                    seq->b = nxt;
+                    obj = seq;
+                }
+                if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) in for-in"; return NULL; }
+                advance(ps);
+                n = node_new(ps, JSN_FORIN);
+                if (for_of) n->op = JS_OP_OF;
+                if (target_is_var == 1) {
+                    jsnode_t *decl = node_new(ps, JSN_VAR);
+                    if (node_add_child(ps, decl, target) < 0) return NULL;
+                    n->a = decl;
+                } else {
+                    n->a = target;
+                }
+                n->b = obj;
+                {
+                    jsnode_t *forin_body = parse_statement(ps);
+                    if (!forin_body) return NULL;
+                    if (node_add_child(ps, n, forin_body) < 0) return NULL;
+                }
+                return n;
+            }
+
+            /* classic three-clause for */
+            n = node_new(ps, JSN_FOR);
+            if (target_is_var == 1) {
+                jsnode_t *decl = node_new(ps, JSN_VAR);
+                if (node_add_child(ps, decl, target) < 0) return NULL;
+                n->a = decl;
+            } else if (target_is_var == 2) {
+                jsnode_t *decl = node_new(ps, JSN_VAR);
+                jsnode_t *assign = target;
+                if (node_add_child(ps, decl, assign) < 0) return NULL;
+                n->a = decl;
+            } else if (target_is_var == 3) {
+                n->a = target;          /* the JSN_VAR declarator list */
+            } else if (target) {
+                n->a = node_new(ps, JSN_EXPR_STMT);
+                n->a->b = target;
+            }
+            /* every init form leaves the first ';' unconsumed */
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) { ps->err = "expected ; in for"; return NULL; }
+            advance(ps);
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) {
+                n->b = parse_expression(ps, 0);
+                if (!n->b) return NULL;
+            }
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_SEMI)) { ps->err = "expected ; in for"; return NULL; }
+            advance(ps);
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) {
+                n->c = parse_expression(ps, 0);
+                if (!n->c) return NULL;
+            }
+            if (!peek_is(ps, JS_TOK_PUNCT, JS_PUNC_RPAREN)) { ps->err = "expected ) in for"; return NULL; }
+            advance(ps);
+        }
+        jsnode_t *for_body = parse_statement(ps);
+        if (!for_body) return NULL;
+        if (node_add_child(ps, n, for_body) < 0) return NULL;
+        return n;
+    }
+
+    /* else: expression statement */
+    return parse_expression_statement(ps);
+}
+
+jsnode_t *jsparser_parse_program(jsparser_t *ps)
+{
+    jsnode_t *root = node_new(ps, JSN_ROOT);
+    if (!root) return NULL;
+
+    for (;;) {
+        if (peek(ps) < 0) return NULL;
+        if (!ps->have_tok) break;
+        jsnode_t *s = parse_statement(ps);
+        if (!s) return NULL;
+        if (node_add_child(ps, root, s) < 0) return NULL;
+    }
+    return root;
+}
+
+void jsparser_init(jsparser_t *ps, const char *src, unsigned len,
+                   char *pool, unsigned pool_size)
+{
+    memset(ps, 0, sizeof(*ps));
+    jslex_init(&ps->lx, src, len);
+    ps->pool = pool;
+    ps->pool_size = pool_size;
+    ps->pool_used = 0;
+    ps->have_tok = 0;
+    ps->depth = 0;
+}
