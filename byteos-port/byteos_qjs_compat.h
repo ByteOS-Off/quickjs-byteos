@@ -1,24 +1,18 @@
 /*
- * byteos_qjs_compat.h — недостающие для QuickJS функции/типы libc,
- * math, pthread и аллокатора в окружении ByteOS.
+ * byteos_qjs_compat.h — недостающие для QuickJS функции libc/math/pthread
+ * в окружении ByteOS (freestanding).
  *
- * ByteOS компилирует код в freestanding без полноценной glibc. QuickJS
- * ожидает стандартные прототипы и функции. Здесь мы объявляем/дополняем то,
- * чего нет в pkg/tcc/byteos/include/math.h / libc.c:
- *   - тригонометрические и гиперболические функции,
- *   - log/exp/log1p/log2/cbrt/hypot,
- *   - fesetround / lrint,
- *   - malloc_usable_size (поддержка аллокатора QuickJS),
- *   - clock_gettime (монотонное время),
- *   - pthread mutex/cond-заглушки (однопоточный режим).
+ * Типы pthread/время берутся из системных заголовков (pthread.h, time.h);
+ * здесь — только недостающие функции.
  *
- * Лицензия: MIT (см. quickjs-2024-01-13/LICENSE). Этот файл — код ByteOS port.
+ * Лицензия: MIT. Код ByteOS port.
  */
 #ifndef BYTEOS_QJS_COMPAT_H
 #define BYTEOS_QJS_COMPAT_H
 
 #include <math.h>
 #include <stddef.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,36 +40,25 @@ double exp(double x);
 double expm1(double x);
 double cbrt(double x);
 double hypot(double x, double y);
+double copysign(double x, double y);
+double nan(const char *tag);
 int    fesetround(int round);
 long   lrint(double x);
+int    isnan(double x);
+int    isinf(double x);
+int    isfinite(double x);
+int    signbit(double x);
 
 /* --- аллокатор --- */
 size_t malloc_usable_size(void *p);
+void  *valloc(size_t size);
+int    posix_memalign(void **memptr, size_t alignment, size_t size);
 
 /* --- время --- */
-#define CLOCK_MONOTONIC 1
-typedef long clockid_t;
-struct timespec { long tv_sec; long tv_nsec; };
 int clock_gettime(clockid_t clk_id, struct timespec *tp);
 
-/* --- pthread: однопоточные заглушки --- */
-typedef struct { int v; } pthread_mutex_t;
-typedef struct { int v; } pthread_mutexattr_t;
-typedef struct { int v; } pthread_cond_t;
-typedef struct { int v; } pthread_condattr_t;
-#define PTHREAD_MUTEX_INITIALIZER { 0 }
-#define PTHREAD_COND_INITIALIZER  { 0 }
-int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a);
-int pthread_mutex_destroy(pthread_mutex_t *m);
-int pthread_mutex_lock(pthread_mutex_t *m);
-int pthread_mutex_unlock(pthread_mutex_t *m);
-int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a);
-int pthread_cond_destroy(pthread_cond_t *c);
-int pthread_cond_signal(pthread_cond_t *c);
-int pthread_cond_broadcast(pthread_cond_t *c);
-int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
-int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
-                           const struct timespec *abstime);
+/* --- pthread (реализации в .c; типы — из системного pthread.h) --- */
+#include <pthread.h>
 
 #ifdef __cplusplus
 }

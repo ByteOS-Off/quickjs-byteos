@@ -14,6 +14,8 @@
  */
 #include "byteos_qjs_compat.h"
 #include <string.h>
+#include <stdlib.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ */
 /* Внутренние утилиты                                                  */
@@ -167,8 +169,36 @@ double cbrt(double x)
 
 double hypot(double x, double y) { return sqrt(p2(x) + p2(y)); }
 
+double copysign(double x, double y)
+{
+    double ax = compat_fabs(x);
+    return (y < 0 || (y == 0 && 1.0 / y < 0)) ? -ax : ax;
+}
+
+double nan(const char *tag) { (void)tag; return __builtin_nan(""); }
+
+/* isnan/isinf/signbit — через свойства double без libm */
+int isnan(double x) { return x != x; }
+int isinf(double x) { return (x == __builtin_inf()) || (x == -__builtin_inf()); }
+int isfinite(double x) { return !(x != x) && !isinf(x); }
+int signbit(double x) { return (x < 0) || (x == 0 && 1.0 / x < 0); }
+
 /* QuickJS вызывает fesetround для контроля округления FPU; no-op */
 int fesetround(int round) { (void)round; return 0; }
+
+/* fenv no-op заглушки (FPU-контроль в ByteOS не критичен) */
+int feclearexcept(int e) { (void)e; return 0; }
+int fegetexceptflag(int *f, int e) { (void)e; if (f) *f = 0; return 0; }
+int feraiseexcept(int e) { (void)e; return 0; }
+int fesetexceptflag(const int *f, int e) { (void)f; (void)e; return 0; }
+int fetestexcept(int e) { (void)e; return 0; }
+int fegetround(void) { return 0; }
+int fegetenv(int *env) { (void)env; return 0; }
+int feholdexcept(int *env) { (void)env; return 0; }
+int fesetenv(const int *env) { (void)env; return 0; }
+int feupdateenv(const int *env) { (void)env; return 0; }
+int feenableexcept(int e) { (void)e; return 0; }
+int fedisableexcept(int e) { (void)e; return 0; }
 
 long lrint(double x) { return (long)(x + (x < 0 ? -0.5 : 0.5)); }
 
@@ -183,6 +213,19 @@ size_t malloc_usable_size(void *p)
     return 32;
 }
 #endif
+
+void *valloc(size_t size) { return malloc(size); }
+
+int posix_memalign(void **memptr, size_t alignment, size_t size)
+{
+    void *p;
+    (void)alignment;               /* пусть аллокатор выровняет сам */
+    if (!memptr) return 22;        /* EINVAL */
+    p = malloc(size);
+    if (!p) return 12;             /* ENOMEM */
+    *memptr = p;
+    return 0;
+}
 
 /* Монотонное время: используем счётчик аптайма ОС (через libc.c уже есть
  * bs_uptime_ms; здесь — заглушка, которую встраивание подменит вызовом). */
