@@ -206,7 +206,7 @@ long lrint(double x) { return (long)(x + (x < 0 ? -0.5 : 0.5)); }
  * размеры отдельно у вызывающего, поэтому вернём минимально правдоподобное
  * значение (32 байта). QuickJS использует его только как подсказку.
  * На хосте (с glibc) эта функция не нужна — используем системную. */
-#if !defined(__GLIBC__)
+#if !defined(__GLIBC__) && !defined(BYTEOS_QJS_OWN_HEAP)
 size_t malloc_usable_size(void *p)
 {
     (void)p;
